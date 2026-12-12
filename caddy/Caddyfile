@@ -311,14 +311,11 @@ HTML {err.status_code}
 
 	# Wallet is an ES-module SPA: force revalidation so a deploy shows up on reload
 	# (covers nested imports a top-level ?v= query would miss; ETag still gives 304s).
-	# The vendored LWK WASM (pkg/, ~12MB) changes rarely; cache it for an hour so reloads do not
-	# re-fetch/re-validate it every time (the main cause of slow wallet reloads). App JS stays no-cache.
-	@walletpkg path /wallet/pkg/*
-	handle @walletpkg {
-		reverse_proxy 127.0.0.1:8080 {
-			header_down Cache-Control "public, max-age=3600"
-		}
-	}
+	# The kit package (pkg/) revalidates like the rest. It is two files of ONE build,
+	# the JavaScript glue and the WASM it instantiates: a browser holding one of them
+	# from an older build beside a fresh copy of the other cannot link them, and the
+	# wallet then shows only "Failed to load". An unchanged file costs one 304, not a
+	# download.
 	@wallet path /wallet /wallet/*
 	handle @wallet {
 		reverse_proxy 127.0.0.1:8080 {
