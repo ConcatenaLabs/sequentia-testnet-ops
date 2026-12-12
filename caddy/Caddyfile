@@ -316,8 +316,12 @@ HTML {err.status_code}
 	# from an older build beside a fresh copy of the other cannot link them, and the
 	# wallet then shows only "Failed to load". An unchanged file costs one 304, not a
 	# download.
+	# The wallet's engines are WebAssembly of several megabytes each (the kit alone is
+	# 18 MB) and compress to about a third: they are compressed on the way out, so a
+	# first visit on a slow link does not sit at "Loading wallet engine" for minutes.
 	@wallet path /wallet /wallet/*
 	handle @wallet {
+		encode zstd gzip
 		reverse_proxy 127.0.0.1:8080 {
 			header_down Cache-Control no-cache
 		}
