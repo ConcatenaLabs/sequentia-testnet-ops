@@ -131,8 +131,10 @@
     <section class="card solo" id="core">
       <div class="info">
         <div class="head"><h2>Sequentia Core</h2><span class="ver" data-ver="node">version 25.2.6</span></div>
-        <p class="desc">The full node and its desktop wallet. It checks every block for itself, holds BTC and every
-          Sequentia asset side by side, and is the software a block producer runs.</p>
+        <p class="desc">The full node and its desktop wallet. It checks every block for itself, and checks each
+          block's Bitcoin anchor against a Bitcoin node: yours if you point it at one, otherwise the
+          testnet's shared node. It holds BTC and every Sequentia asset side by side, and is the
+          software a block producer runs.</p>
       </div>
       <div class="get">
         <a class="dl" data-os="linux" href="../sequentia-core-25.2.6-linux-x86_64.tar.gz" download>
