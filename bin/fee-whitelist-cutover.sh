@@ -679,7 +679,7 @@ switch_back_paste() {
   [ -n "$s" ] || s=$(ls -dt $SWITCH_GLOB 2>/dev/null | head -n 1 || true)
   v=${s##*/node-cutover-v}
   if [ -n "$s" ] && [ "$v" != "$s" ]; then
-    echo "ssh seq 'BACK=1${1:+ $1} bash -s' < ~/Documents/arca/owner/node_cutover_${v}_2_switch.sh"
+    echo "ssh seq 'BACK=1${1:+ $1} bash -s' < node_cutover_${v}_2_switch.sh"
   else
     echo "the node release's switch with BACK=1${1:+ $1}"
   fi
