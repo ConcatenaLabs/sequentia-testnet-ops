@@ -51,7 +51,10 @@ CI (`.github/workflows/checks.yml`) runs on every pull request and on `main`: `s
 warning` over every `*.sh`, a compile of every Python file, the proxy tests
 (`bin/node-rpc-proxy-limits-test.py`, `bitcoin-ark/fee-proxy.test.py`), the Bitcoin ark refill's
 guards against a regtest Bitcoin Core (`makers/bark_refill_test.py`) and the regression suite's
-unit tests. The regression suite itself runs against the live testnet and is not part of it.
+unit tests. The regression suite itself runs against the live testnet and is not part of it. A
+capability that ships on a user-facing surface gets its row in `regression/CAPABILITIES.md` and its
+check under `regression/checks/` in the same change; one removed intentionally takes its row and
+check out with it.
 
 ## The routes
 
@@ -350,7 +353,8 @@ bin/apply-caddy.sh
 ```
 
 `apply-caddy.sh` refuses a Caddyfile that does not validate and installs
-nothing then. An edit made on the box by hand shows up in
+nothing then — an invalid Caddyfile would otherwise take every product down at
+the next reload. An edit made on the box by hand shows up in
 `bin/caddy-drift.sh`; commit it here or apply the checkout, so the file the
 repository holds is the file that runs.
 
@@ -446,10 +450,18 @@ names the JSON answer in its status table.
 
 ## A new secret
 
-Add the placeholder to the Caddyfile as `{$NAME}`, the name to
-`caddy/caddy.env.example` with a description, and the value to
-`/etc/caddy/caddy.env` on the box, in single quotes. `apply-caddy.sh` reads
-the file the way systemd does, so a `$` inside a value is safe.
+`caddy/Caddyfile` is public and holds no secrets. Add a Caddy secret as a
+`{$NAME}` placeholder in the Caddyfile, list the name with a description in
+`caddy/caddy.env.example`, and put the value in `/etc/caddy/caddy.env` on the
+box in single quotes. `apply-caddy.sh` reads the file the way systemd does, so
+a `$` inside a value is safe.
+
+Never put a credential on a process command line or in a systemd unit's
+`Environment=` or `ExecStart=`. Every user on the box can read a command line
+(`ps`, `/proc/<pid>/cmdline`) and every unit's `Environment=` and `ExecStart=`
+(`systemctl show`), regardless of the file's permissions. A unit takes secrets
+from a mode-600 `EnvironmentFile=` or `LoadCredential=`, and passes none to its
+program as an argument.
 
 ## The download pages
 
@@ -702,7 +714,9 @@ first use, and each maker appends to its own log in `/root/seqob-test/run`.
 
 Amounts come from the price feed and the asset registry on the box. Those are
 separate services, so a script waits until they answer before it starts
-anything, and it starts no maker whose amounts did not come out as whole atoms.
+anything, and it starts no maker whose amounts did not come out as whole atoms
+(a maker launched with an empty argument prints its usage text on every
+relaunch and fills the disk).
 Both scripts compute them each time they launch a maker: a maker retires its
 offers at expiry (an hour) and is relaunched at the price of that moment. In
 `pureln-fleet.sh` each level is priced on its own size, so the ladder moves away
