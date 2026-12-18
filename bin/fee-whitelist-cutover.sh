@@ -11,8 +11,7 @@
 # operator's node is connected to its price server by its configuration file.
 #
 # Run from a laptop, in three stages around the release cutover, which stops the
-# whole fleet, swaps the binary and starts it again (the node repository's
-# CLAUDE.md, "Upgrading the committee"):
+# whole fleet, swaps the binary and starts it again:
 #
 #   ssh seq 'STAGE=before bash -s'  < bin/fee-whitelist-cutover.sh   # fleet running, before anything moves
 #   ssh seq 'STAGE=stopped bash -s' < bin/fee-whitelist-cutover.sh   # every node stopped, new binaries in place
