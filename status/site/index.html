@@ -19,10 +19,6 @@
   .verdict.up{border-color:var(--up)} .verdict.down{border-color:var(--down)}
   .verdict .dot{display:inline-block;width:12px;height:12px;border-radius:50%;margin-right:10px;background:var(--dim);vertical-align:middle}
   .verdict.up .dot{background:var(--up)} .verdict.down .dot{background:var(--down)}
-  .upgrade{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;border-radius:12px;padding:13px 16px;margin:0 0 20px;background:rgba(245,179,1,.08);border:1px solid rgba(245,179,1,.45);font-size:14.5px;line-height:1.45}
-  .upgrade .tag{display:inline-block;padding:2px 9px;border-radius:999px;background:var(--accent);color:#141414;font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.03em;white-space:nowrap}
-  .upgrade .text{flex:1 1 240px}
-  .upgrade .cta{font-weight:600;white-space:nowrap}
   h2{font-size:15px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:28px 0 10px}
   .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px 20px;margin:0 0 12px}
   .chain{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px}
@@ -50,12 +46,6 @@
   </div>
 
   <div id="verdict" class="verdict"><span class="dot"></span><span id="verdict-text">Checking…</span></div>
-
-  <div id="upgrade-banner" class="upgrade" role="region" aria-label="Testnet upgrade announcement">
-    <span class="tag" id="upgrade-tag">Testnet upgrade</span>
-    <span class="text" id="upgrade-text"><strong>Sequentia Core 25.3.0</strong> activates at block <strong>265,500</strong> (explicit finality, on-chain stake authorization, native BTC payment proofs).</span>
-    <a class="cta" href="/download/core/">Download v25.3.0</a>
-  </div>
 
   <h2>The Sequentia chain</h2>
   <div class="card">
@@ -114,17 +104,6 @@ async function getJson(url) {
 
 function showChain(c) {
   $('height').textContent = n(c.height)
-  const target = 265500
-  if (typeof c.height === 'number' && Number.isFinite(c.height)) {
-    if (c.height >= target) {
-      $('upgrade-tag').textContent = 'Upgrade active'
-      $('upgrade-text').textContent = 'Sequentia Core 25.3.0 is now active on the public testnet (block 265,500). Run v25.3.0 to stay in sync.'
-    } else {
-      const rem = target - c.height
-      const hrs = Math.max(1, Math.round(rem / 60))
-      $('upgrade-text').textContent = `Sequentia Core 25.3.0 activates at block 265,500 (${n(rem)} blocks remaining, ~${hrs}h). Update nodes before activation.`
-    }
-  }
   $('age').textContent = ago(c.blocks.age_seconds)
   const blockWords = { on_time: ['On time', 'ok'], late: ['Late: blocks are slower than usual', 'warn'], stalled: ['Stalled: no new block for a while', 'bad'] }[c.blocks.state]
   $('age-note').textContent = blockWords[0]; $('age-note').className = 'note ' + blockWords[1]

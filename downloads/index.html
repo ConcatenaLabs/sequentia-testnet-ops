@@ -107,12 +107,6 @@
     details.check{padding:16px}
   }
   @media (prefers-reduced-motion:reduce){*{transition:none!important}}
-  .upgrade-banner{display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px;margin:20px 0 0;padding:14px 18px;
-                  background:rgba(255,198,41,.08);border:1px solid rgba(255,198,41,.45);border-radius:12px;font-size:14.5px;line-height:1.45}
-  .upgrade-banner .pill{display:inline-block;padding:3px 9px;border-radius:999px;background:var(--gold);color:var(--gold-ink);
-                        font-size:12px;font-weight:700;letter-spacing:.03em;text-transform:uppercase;white-space:nowrap}
-  .upgrade-banner .msg{flex:1 1 260px}
-  .upgrade-banner a{color:var(--gold);font-weight:600;white-space:nowrap}
 </style>
 </head>
 <body>
@@ -127,12 +121,6 @@
     </div>
     <span class="chain">Testnet: coins and assets have no value</span>
   </header>
-
-  <section class="upgrade-banner" aria-label="Testnet upgrade announcement">
-    <span class="pill">Testnet upgrade</span>
-    <span class="msg"><b>Sequentia Core 25.3.0</b> activates at block <b>265,500</b> (explicit block finality, on-chain stake authorization, and native BTC payment proofs). Node operators and block producers should update before activation.</span>
-    <a href="#core">Get v25.3.0 &#8595;</a>
-  </section>
 
   <nav class="jump" aria-label="Products">
     <a href="#core">Sequentia Core</a><a href="#fulmen">Fulmen</a><a href="#seqognito">Seqognito</a><a href="#ambra">Ambra mobile</a><a href="#extension">Ambra browser</a><a href="#pignus">Pignus CLI</a>
