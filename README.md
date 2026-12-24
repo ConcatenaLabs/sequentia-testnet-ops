@@ -226,10 +226,23 @@ the next maker, saying why. Once every maker passed it restarts the other
 units that run from a maker checkout (the volume wallets), times three firm
 offers of the leaf maker, each released at once, and counts each maker's
 forfeit errors. Every move and every step back is written to
-`/root/deploy-leaf-makers/history`. Pasted again it moves nothing, restarts
-nothing (`FORCE_RESTART=1` restarts them) and checks every maker's `/health`. A paste cut short
-before it printed `=== done ===` is pasted again with `FORCE_RESTART=1`, so every maker runs
-the commit its checkout holds.
+`/root/deploy-leaf-makers/history`. Before a checkout moves, the script writes
+a pending marker under `/root/deploy-leaf-makers/pending/` (plus a marker for
+its volume wallets when present) and removes each marker only once its makers
+or volume wallets have settled (or after a rollback completes). If a restart
+fails (health-lock timeout, nonzero `systemctl restart`, or a unit that does
+not come back active), a signal (`SIGHUP`, `SIGINT`, `SIGTERM`) interrupts the
+run, or an unexpected `set -e` failure occurs while a checkout is pending, its
+`EXIT` trap puts that checkout back on the commit it ran, restarts any units
+already restarted from it, and records the step back in
+`/root/deploy-leaf-makers/history` (keeping the pending marker on disk if
+rollback itself cannot complete). If an earlier run was killed before its
+`EXIT` trap could run, pasting again sees the pending marker and still sizes,
+restarts and watches that checkout's makers (rolling back to its previous
+commit if any misses) without needing `FORCE_RESTART=1`, and refuses malformed
+pending markers rather than skipping recovery. Pasted again once every checkout
+and its units have no pending markers, it moves nothing, restarts nothing
+(`FORCE_RESTART=1` restarts them) and checks every maker's `/health`.
 
 `bin/deploy-leaf-makers.test.sh` runs it in a container as the box does: as
 root, with the makers' users owning their checkouts and git run as them, and a
@@ -237,8 +250,14 @@ stand-in for `systemctl` and the makers. It moves all three makers on a good
 commit, leaves everything on a second paste, puts the BTC maker back by itself
 when it ends no sync pass, puts `/opt/leaf-maker` and both its makers back
 when the agents' maker ends no upkeep pass, refuses a checkout that another
-unit runs from, and puts the BTC maker's checkout back, unrestarted, when the
-new library's sizing of its store fails or answers no sizing. CI runs it on every pull request.
+unit runs from, puts the BTC maker's checkout back, unrestarted, when the
+library's sizing of its store fails or answers no sizing, recovers a paste
+killed during sizing on a second paste (including parent-only `SIGKILL` lock
+release, rolling back a bad commit to its prior commit, shared-checkout
+rollback and recovery, and malformed marker refusal), and verifies that the
+`EXIT` trap rolls back checkouts and affected units on a crash or nonzero exit
+during restart, a health-lock timeout, a `SIGTERM` during sizing, or an
+unexpected `set -e` failure. CI runs it on every pull request.
 
 ## The network's fee whitelist
 

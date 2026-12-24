@@ -3,17 +3,36 @@
 # as root, with the makers' users (leafmaker, leafmakerbtc) owning their checkouts, cloned from an
 # origin of commits made here, and git run as those users. A stand-in `systemctl` (SYSTEMCTL) runs
 # each unit's stand-in maker with runuser as its user; the stand-in answers /health as the maker does,
-# its sync and upkeep ending passes or not as the commit it runs says. Seven runs:
+# its sync and upkeep ending passes or not as the commit it runs says. Runs:
 #   1. a commit every maker keeps itself on: all three move, one at a time, and pass;
 #   2. pasted again: nothing moves or restarts, every maker is checked;
 #   3. a commit on which the BTC maker ends no sync pass: it is put back by itself, restarted on the
 #      commit it ran, and nothing after it moves;
 #   4. a commit on which only the agents' maker ends no upkeep pass: the checkout it shares goes back,
-#      and both makers that run from it restart on it; the BTC maker stays on the new commit.
+#      and both makers that run from it restart on it; the BTC maker stays on the new commit;
 #   5. a unit that is neither a maker nor a volume wallet runs from a maker checkout: refused before
 #      anything moves;
 #   6, 7. the new library's sizing of the BTC maker's store fails, or answers no sizing: its checkout
-#      goes back, it is not restarted, and nothing after it moves.
+#      goes back, it is not restarted, and nothing after it moves;
+#   8. a paste killed (parent PID only) during the BTC maker's sizing (before restart), then DRY=1
+#      and pasted again with the same COMMIT: the sizing child does not hold the deploy lock, DRY=1
+#      leaves marker and history untouched, the second paste sees the pending marker and restarts
+#      every maker instead of skipping, and a third paste restarts nothing;
+#   9. a paste killed during sizing on a bad commit, then pasted again: the second paste rolls back
+#      to the commit the checkout ran before the first paste;
+#  10. a paste killed during the agents' maker's sizing (after the BTC and main makers passed):
+#      both rollback before restarting the main maker (proving PEND_RESTARTED restores it to OLD)
+#      and clean recovery (leaving BTC alone while finishing the shared checkout and volume wallet);
+#  11. a maker exits at once or systemctl restart returns nonzero (BTC and shared-checkout agents'
+#      cases): the EXIT trap puts the checkout back, restarts affected units on OLD, and records history;
+#  12. the makers' health lock is held past timeout during restart: the EXIT trap puts the checkout
+#      back without restarting the untouched maker and records history;
+#  13. an unexpected set -e failure after the checkout moves: the EXIT trap puts the checkout back
+#      and records history;
+#  14. SIGTERM to the deploy PID during sizing: interrupts promptly and rolls back via EXIT trap;
+#  15. malformed pending marker: refused loudly instead of silently skipping recovery;
+#  16. deploying OLD (ALLOW_BACK=1) after an interrupted OLD -> GOOD move that fails: does not
+#      reverse rollback onto unfinished GOOD and keeps the pending marker.
 # Needs docker; uses the node:22-bookworm image.  bin/deploy-leaf-makers.test.sh
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -34,10 +53,20 @@ commit() { # $1 name, $2 behaviour json
   cat > tooling/lsp/leaf-maker.mjs <<'MAKER'
 // stand-in maker: export function workingSizes export function roomNow export function syncStanding
 import { createServer } from 'node:http'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 const cfg = JSON.parse(readFileSync(process.argv[process.argv.indexOf('--config') + 1], 'utf8'))
 const how = JSON.parse(readFileSync(new URL('./stand-in.json', import.meta.url), 'utf8'))
 if (process.argv.includes('--size')) {
+  if (existsSync('/tmp/hold-size')) {
+    const target = readFileSync('/tmp/hold-size', 'utf8').trim()
+    if (!target || target === cfg.listen) {
+      writeFileSync('/tmp/sizing-started', cfg.listen)
+      const deadline = Date.now() + 30000
+      while (existsSync('/tmp/hold-size') && Date.now() < deadline) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100)
+      }
+    }
+  }
   if (how.size === 'fail') { console.error('sizing failed: cannot read the store'); process.exit(1) }
   if (how.size === 'garbage') { console.log('not a sizing'); process.exit(0) }
   console.log(JSON.stringify({ store: { bytes: 362000000, live_coins: 640 }, took_ms: 900, steps: { refresh: { items: 640,
@@ -45,6 +74,7 @@ if (process.argv.includes('--size')) {
     before_items_ms: { refused_each_slice: 1, refused_each_slice_by_an_older_library: 2400, refused_read_once: 150 } } } }))
   process.exit(0)
 }
+if ((how.crash || []).includes(cfg.listen)) { console.error('maker exited at once'); process.exit(1) }
 const t0 = Date.now(), at = (s) => s != null && !(how.never || []).includes(cfg.listen) && Date.now() - t0 >= s * 1000
 const upkeepNever = (how.upkeep_never || []).includes(cfg.listen)
 console.log(new Date().toISOString() + ' working coins of at most: X 1000, Y 1000')
@@ -68,6 +98,10 @@ git checkout -q "$OLD"; git checkout -q -b bad3
 SIZE_FAIL=$(commit size-fail '{"name":"size-fail","sync_after":2,"upkeep_after":4,"size":"fail"}')
 git checkout -q "$OLD"; git checkout -q -b bad4
 SIZE_GARBAGE=$(commit size-garbage '{"name":"size-garbage","sync_after":2,"upkeep_after":4,"size":"garbage"}')
+git checkout -q "$OLD"; git checkout -q -b bad5
+CRASH_BTC=$(commit crash-btc '{"name":"crash-btc","sync_after":2,"upkeep_after":4,"crash":["127.0.0.1:9978"]}')
+git checkout -q "$OLD"; git checkout -q -b bad6
+CRASH_AGENTS=$(commit crash-agents '{"name":"crash-agents","sync_after":2,"upkeep_after":4,"crash":["127.0.0.1:9977"]}')
 git clone -q --bare /src /srv/origin.git; chmod -R a+rX /srv/origin.git
 # On the box the origin is GitHub; here it is a directory of root's, which the makers' users may read.
 git config --system --add safe.directory /srv/origin.git
@@ -89,15 +123,17 @@ cat > /usr/local/bin/fake-systemctl <<'SC'
 # A stand-in for systemctl: each unit of /etc/fake-units/list runs node on its checkout's maker, as its user.
 row() { grep "^$1|" /etc/fake-units/list; }
 pidf() { echo "/run/fake/$1.pid"; }
-active() { [ -f "$(pidf "$1")" ] && kill -0 "$(cat "$(pidf "$1")")" 2>/dev/null; }
+active() { local p; [ -f "$(pidf "$1")" ] || return 1; p=$(cat "$(pidf "$1")"); kill -0 "$p" 2>/dev/null || return 1; [ "$(awk '{print $3}' "/proc/$p/stat" 2>/dev/null || true)" != Z ]; }
 case "$1" in
   list-units) cut -d'|' -f1 /etc/fake-units/list | sed 's/$/ loaded active running stand-in/' ;;
-  show) u=${!#}; IFS='|' read -r _ d _ _ cfg <<<"$(row "$u")"
+  show) u=${!#}; [ -f /tmp/fail-execstart ] && [ "$3" = ExecStart ] && exit 1
+    IFS='|' read -r _ d _ _ cfg <<<"$(row "$u")"
     case "$3" in WorkingDirectory) echo "$d" ;; ExecStart) echo "{ path=$(command -v node) ; argv[]=$(command -v node) tooling/lsp/leaf-maker.mjs --config $cfg ; }" ;; esac ;;
   is-active) active "${!#}" ;;
   restart) u=$2; IFS='|' read -r _ d user _ cfg <<<"$(row "$u")"
     # The unit's processes are one session (setsid): stopped together, as systemd stops a unit's cgroup.
     if active "$u"; then p=$(cat "$(pidf "$u")"); kill -- -"$p"; for _ in $(seq 50); do kill -0 "$p" 2>/dev/null || break; sleep 0.1; done; fi
+    if [ -f /tmp/fail-restart ] && [ "$(cat /tmp/fail-restart)" = "$u" ]; then rm -f /tmp/fail-restart; exit 1; fi
     cd "$d"; setsid runuser -u "$user" -- node tooling/lsp/leaf-maker.mjs --config "$cfg" >>"/run/fake/$u.log" 2>&1 8>&- 9>&- &
     echo $! > "$(pidf "$u")"
     sleep 0.5 ;;
@@ -189,5 +225,244 @@ for c in "6 $SIZE_FAIL its store's sizing failed: sizing failed: cannot read the
   [ "$(version 127.0.0.1:9978)" = old ] || fail "run $k: the BTC maker does not run OLD"
   echo "ok $k"
 done
+
+no_pending() { [ -z "$(ls -A /root/deploy-leaf-makers/pending 2>/dev/null || true)" ]; }
+wait_for_file() { local f=$1 n=${2:-150}; for _ in $(seq "$n"); do [ -f "$f" ] && return 0; sleep 0.1; done; return 1; }
+kill_bg() { local p=$1; kill -9 -- -"$p" 2>/dev/null || kill -9 "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true; }
+
+echo "--- 8. parent-only SIGKILL during BTC sizing, DRY=1 invariants, and second paste"
+back_to_old
+rm -f /tmp/hold-size /tmp/sizing-started
+echo "127.0.0.1:9978" > /tmp/hold-size
+setsid env SYSTEMCTL=fake-systemctl JOURNALCTL=fake-journalctl FLOOR="$OLD" LIBRARY="$LIB" SYNC_WAIT=8 UPKEEP_WAIT=12 POLL=1 COMMIT="$GOOD" bash /deploy.sh > /tmp/run-8a.log 2>&1 &
+pid=$!
+wait_for_file /tmp/sizing-started 150 || { kill_bg "$pid"; cat /tmp/run-8a.log; fail "run 8a: BTC sizing did not start"; }
+# Kill ONLY the deploy parent PID (not the process group) while the sizing child is still alive,
+# proving the child does not hold the deploy lock (FD 9).
+kill -9 "$pid" 2>/dev/null || true
+wait "$pid" 2>/dev/null || true
+[ "$(head_of $BTC leafmakerbtc)" = "$GOOD" ] || fail "run 8a: BTC checkout did not move before kill"
+[ "$(version 127.0.0.1:9978)" = old ] || fail "run 8a: BTC maker already restarted before kill"
+no_pending && fail "run 8a: pending marker missing after SIGKILL"
+pending_snap=$(sha256sum /root/deploy-leaf-makers/pending/*)
+hist_before=$(wc -l < /root/deploy-leaf-makers/history)
+env DRY=1 SYSTEMCTL=fake-systemctl JOURNALCTL=fake-journalctl FLOOR="$OLD" LIBRARY="$LIB" SYNC_WAIT=8 UPKEEP_WAIT=12 POLL=1 COMMIT="$GOOD" bash /deploy.sh > /tmp/run-8dry.log 2>&1 || { cat /tmp/run-8dry.log; fail "run 8 dry stopped"; }
+grep -q 'already running' /tmp/run-8dry.log && { cat /tmp/run-8dry.log; fail "run 8 dry: sizing child leaked deploy lock"; }
+grep -q 'pending from an earlier unfinished run' /tmp/run-8dry.log || { cat /tmp/run-8dry.log; fail "run 8 dry: did not report pending marker"; }
+[ "$(sha256sum /root/deploy-leaf-makers/pending/*)" = "$pending_snap" ] || fail "run 8 dry: modified pending marker"
+[ "$(wc -l < /root/deploy-leaf-makers/history)" = "$hist_before" ] || fail "run 8 dry: wrote to history"
+[ "$(head_of $BTC leafmakerbtc)" = "$GOOD" ] && [ "$(head_of $MAIN leafmaker)" = "$OLD" ] || fail "run 8 dry: moved a checkout"
+[ "$(version 127.0.0.1:9978)" = old ] || fail "run 8 dry: restarted BTC maker"
+rm -f /tmp/hold-size /tmp/sizing-started
+run "$GOOD" 8b || { cat /tmp/run-8b.log; fail "run 8b stopped"; }
+grep -q '=== done ===' /tmp/run-8b.log || fail "run 8b did not end"
+grep -q 'leaf-maker-btc.service restarted on' /tmp/run-8b.log || { cat /tmp/run-8b.log; fail "run 8b: skipped BTC restart"; }
+for a in 9978 9979 9977 9601; do [ "$(version 127.0.0.1:$a)" = good ] || fail "run 8b: :$a does not run GOOD"; done
+no_pending || fail "run 8b: pending marker left behind"
+run "$GOOD" 8c || { cat /tmp/run-8c.log; fail "run 8c stopped"; }
+grep -q 'restarted on' /tmp/run-8c.log && { cat /tmp/run-8c.log; fail "run 8c restarted a maker"; }
+[ "$(grep -c 'not restarted' /tmp/run-8c.log)" = 3 ] || { cat /tmp/run-8c.log; fail "run 8c: three makers left as they were"; }
+echo "ok 8"
+
+echo "--- 9. paste killed during sizing on BAD_BTC, then pasted again rolls back to OLD"
+back_to_old
+rm -f /tmp/hold-size /tmp/sizing-started
+echo "127.0.0.1:9978" > /tmp/hold-size
+setsid env SYSTEMCTL=fake-systemctl JOURNALCTL=fake-journalctl FLOOR="$OLD" LIBRARY="$LIB" SYNC_WAIT=8 UPKEEP_WAIT=12 POLL=1 COMMIT="$BAD_BTC" bash /deploy.sh > /tmp/run-9a.log 2>&1 &
+pid=$!
+wait_for_file /tmp/sizing-started 150 || { kill_bg "$pid"; cat /tmp/run-9a.log; fail "run 9a: BTC sizing did not start"; }
+kill_bg "$pid"
+rm -f /tmp/hold-size /tmp/sizing-started
+[ "$(head_of $BTC leafmakerbtc)" = "$BAD_BTC" ] || fail "run 9a: BTC checkout did not move"
+[ "$(version 127.0.0.1:9978)" = old ] || fail "run 9a: BTC maker already restarted"
+hist_before=$(wc -l < /root/deploy-leaf-makers/history)
+if run "$BAD_BTC" 9b; then cat /tmp/run-9b.log; fail "run 9b should stop"; fi
+grep -q 'rolled back' /tmp/run-9b.log || { cat /tmp/run-9b.log; fail "run 9b: not rolled back"; }
+[ "$(head_of $BTC leafmakerbtc)" = "$OLD" ] || fail "run 9b: BTC checkout not back on OLD"
+[ "$(version 127.0.0.1:9978)" = old ] || fail "run 9b: BTC maker does not run OLD"
+tail -n +"$((hist_before + 1))" /root/deploy-leaf-makers/history | grep -q "back to $OLD" || fail "run 9b: no history rollback line"
+no_pending || fail "run 9b: pending marker left behind"
+echo "ok 9"
+
+echo "--- 10a. shared checkout killed during agents' sizing, then fails before restarting leaf-maker -> rolls back leaf-maker too"
+back_to_old
+rm -f /tmp/hold-size /tmp/sizing-started
+echo "127.0.0.1:9977" > /tmp/hold-size
+setsid env SYSTEMCTL=fake-systemctl JOURNALCTL=fake-journalctl FLOOR="$OLD" LIBRARY="$LIB" SYNC_WAIT=8 UPKEEP_WAIT=12 POLL=1 COMMIT="$GOOD" bash /deploy.sh > /tmp/run-10a.log 2>&1 &
+pid=$!
+wait_for_file /tmp/sizing-started 400 || { kill_bg "$pid"; cat /tmp/run-10a.log; fail "run 10a: agents sizing did not start"; }
+kill_bg "$pid"
+rm -f /tmp/hold-size /tmp/sizing-started
+[ "$(head_of $BTC leafmakerbtc)" = "$GOOD" ] && [ "$(version 127.0.0.1:9978)" = good ] || fail "run 10a: BTC did not finish before kill"
+[ "$(head_of $MAIN leafmaker)" = "$GOOD" ] && [ "$(version 127.0.0.1:9979)" = good ] || fail "run 10a: leaf-maker did not finish before kill"
+[ "$(version 127.0.0.1:9977)" = old ] && [ "$(version 127.0.0.1:9601)" = old ] || fail "run 10a: agents or volume wallet already moved"
+touch /tmp/fail-execstart
+if run "$GOOD" 10rb; then rm -f /tmp/fail-execstart; cat /tmp/run-10rb.log; fail "run 10rb should stop"; fi
+rm -f /tmp/fail-execstart
+grep -q 'rolled back' /tmp/run-10rb.log || { cat /tmp/run-10rb.log; fail "run 10rb: not rolled back"; }
+[ "$(head_of $BTC leafmakerbtc)" = "$GOOD" ] && [ "$(version 127.0.0.1:9978)" = good ] || fail "run 10rb: BTC should stay on GOOD"
+[ "$(head_of $MAIN leafmaker)" = "$OLD" ] || fail "run 10rb: MAIN not back on OLD"
+[ "$(version 127.0.0.1:9979)" = old ] || fail "run 10rb: previously restarted leaf-maker not rolled back to OLD"
+[ "$(version 127.0.0.1:9977)" = old ] && [ "$(version 127.0.0.1:9601)" = old ] || fail "run 10rb: agents or volume wallet moved"
+no_pending || fail "run 10rb: pending marker left behind"
+echo "ok 10a"
+
+echo "--- 10b. shared checkout killed during agents' sizing, then pasted again finishes cleanly"
+back_to_old
+rm -f /tmp/hold-size /tmp/sizing-started
+echo "127.0.0.1:9977" > /tmp/hold-size
+setsid env SYSTEMCTL=fake-systemctl JOURNALCTL=fake-journalctl FLOOR="$OLD" LIBRARY="$LIB" SYNC_WAIT=8 UPKEEP_WAIT=12 POLL=1 COMMIT="$GOOD" bash /deploy.sh > /tmp/run-10c.log 2>&1 &
+pid=$!
+wait_for_file /tmp/sizing-started 400 || { kill_bg "$pid"; cat /tmp/run-10c.log; fail "run 10c: agents sizing did not start"; }
+kill_bg "$pid"
+rm -f /tmp/hold-size /tmp/sizing-started
+run "$GOOD" 10b || { cat /tmp/run-10b.log; fail "run 10b stopped"; }
+grep -q '=== done ===' /tmp/run-10b.log || fail "run 10b did not end"
+grep -q 'leaf-maker-btc.service: its checkout did not move, not restarted' /tmp/run-10b.log || { cat /tmp/run-10b.log; fail "run 10b: BTC maker should not have restarted"; }
+for a in 9978 9979 9977 9601; do [ "$(version 127.0.0.1:$a)" = good ] || fail "run 10b: :$a does not run GOOD"; done
+no_pending || fail "run 10b: pending marker left behind"
+echo "ok 10b"
+
+echo "--- 11a. BTC maker exits at once on restart: EXIT trap puts checkout back and restarts it"
+back_to_old
+hist_before=$(wc -l < /root/deploy-leaf-makers/history)
+if env SYSTEMCTL=fake-systemctl JOURNALCTL=fake-journalctl FLOOR="$OLD" LIBRARY="$LIB" SYNC_WAIT=8 UPKEEP_WAIT=12 POLL=1 RESTART_WAIT=2 COMMIT="$CRASH_BTC" bash /deploy.sh > /tmp/run-11a.log 2>&1; then
+  cat /tmp/run-11a.log; fail "run 11a should stop"
+fi
+grep -q 'leaf-maker-btc.service did not come back after its restart' /tmp/run-11a.log || { cat /tmp/run-11a.log; fail "run 11a: restart failure not named"; }
+grep -q 'rolled back' /tmp/run-11a.log || { cat /tmp/run-11a.log; fail "run 11a: not rolled back"; }
+[ "$(head_of $BTC leafmakerbtc)" = "$OLD" ] || fail "run 11a: BTC checkout not back on OLD"
+fake-systemctl is-active --quiet leaf-maker-btc.service || fail "run 11a: BTC maker left stopped"
+[ "$(version 127.0.0.1:9978)" = old ] || fail "run 11a: BTC maker does not run OLD"
+[ "$(head_of $MAIN leafmaker)" = "$OLD" ] && [ "$(version 127.0.0.1:9979)" = old ] || fail "run 11a: MAIN moved"
+tail -n +"$((hist_before + 1))" /root/deploy-leaf-makers/history | grep -q "back to $OLD" || fail "run 11a: no history rollback line"
+no_pending || fail "run 11a: pending marker left behind"
+echo "ok 11a"
+
+echo "--- 11b. agents' maker exits at once on restart: shared checkout and both makers go back"
+back_to_old
+hist_before=$(wc -l < /root/deploy-leaf-makers/history)
+if env SYSTEMCTL=fake-systemctl JOURNALCTL=fake-journalctl FLOOR="$OLD" LIBRARY="$LIB" SYNC_WAIT=8 UPKEEP_WAIT=12 POLL=1 RESTART_WAIT=2 COMMIT="$CRASH_AGENTS" bash /deploy.sh > /tmp/run-11b.log 2>&1; then
+  cat /tmp/run-11b.log; fail "run 11b should stop"
+fi
+grep -q 'leaf-maker-agents.service did not come back after its restart' /tmp/run-11b.log || { cat /tmp/run-11b.log; fail "run 11b: restart failure not named"; }
+grep -q 'rolled back' /tmp/run-11b.log || { cat /tmp/run-11b.log; fail "run 11b: not rolled back"; }
+[ "$(head_of $BTC leafmakerbtc)" = "$CRASH_AGENTS" ] && [ "$(version 127.0.0.1:9978)" = crash-agents ] || fail "run 11b: BTC maker should stay on new commit"
+[ "$(head_of $MAIN leafmaker)" = "$OLD" ] || fail "run 11b: shared checkout not back on OLD"
+for u in leaf-maker.service leaf-maker-agents.service; do fake-systemctl is-active --quiet "$u" || fail "run 11b: $u left stopped"; done
+for a in 9979 9977 9601; do [ "$(version 127.0.0.1:$a)" = old ] || fail "run 11b: :$a does not run OLD"; done
+tail -n +"$((hist_before + 1))" /root/deploy-leaf-makers/history | grep -q "$MAIN back to $OLD" || fail "run 11b: no history rollback line"
+no_pending || fail "run 11b: pending marker left behind"
+echo "ok 11b"
+
+echo "--- 11c. nonzero systemctl restart exit: EXIT trap puts checkout back and restarts unit"
+back_to_old
+hist_before=$(wc -l < /root/deploy-leaf-makers/history)
+echo "leaf-maker-btc.service" > /tmp/fail-restart
+if run "$GOOD" 11c; then
+  rm -f /tmp/fail-restart; cat /tmp/run-11c.log; fail "run 11c should stop"
+fi
+rm -f /tmp/fail-restart
+grep -q 'leaf-maker-btc.service failed to restart' /tmp/run-11c.log || { cat /tmp/run-11c.log; fail "run 11c: restart exit failure not named"; }
+grep -q 'rolled back' /tmp/run-11c.log || { cat /tmp/run-11c.log; fail "run 11c: not rolled back"; }
+[ "$(head_of $BTC leafmakerbtc)" = "$OLD" ] || fail "run 11c: BTC checkout not back on OLD"
+fake-systemctl is-active --quiet leaf-maker-btc.service || fail "run 11c: BTC maker left stopped"
+[ "$(version 127.0.0.1:9978)" = old ] || fail "run 11c: BTC maker does not run OLD"
+tail -n +"$((hist_before + 1))" /root/deploy-leaf-makers/history | grep -q "back to $OLD" || fail "run 11c: no history rollback line"
+no_pending || fail "run 11c: pending marker left behind"
+echo "ok 11c"
+
+echo "--- 12. health lock timeout during restart: EXIT trap puts checkout back without restarting"
+back_to_old
+hist_before=$(wc -l < /root/deploy-leaf-makers/history)
+rm -f /tmp/lock-held; touch /tmp/lock-hold
+( exec 7>>/run/lock/seqob-liquidity-health.lock; flock 7; touch /tmp/lock-held; while [ -f /tmp/lock-hold ]; do sleep 0.1; done ) &
+lock_pid=$!
+wait_for_file /tmp/lock-held 50 || fail "run 12: could not acquire health lock"
+if env SYSTEMCTL=fake-systemctl JOURNALCTL=fake-journalctl FLOOR="$OLD" LIBRARY="$LIB" SYNC_WAIT=8 UPKEEP_WAIT=12 POLL=1 HEALTH_LOCK_WAIT=1 COMMIT="$GOOD" bash /deploy.sh > /tmp/run-12.log 2>&1; then
+  rm -f /tmp/lock-hold /tmp/lock-held; wait "$lock_pid" 2>/dev/null || true
+  cat /tmp/run-12.log; fail "run 12 should stop"
+fi
+rm -f /tmp/lock-hold /tmp/lock-held; wait "$lock_pid" 2>/dev/null || true
+grep -q 'held /run/lock/seqob-liquidity-health.lock' /tmp/run-12.log || { cat /tmp/run-12.log; fail "run 12: lock timeout not named"; }
+grep -q 'rolled back' /tmp/run-12.log || { cat /tmp/run-12.log; fail "run 12: not rolled back"; }
+grep -q 'restarted on' /tmp/run-12.log && { cat /tmp/run-12.log; fail "run 12: BTC maker should not have restarted"; }
+[ "$(head_of $BTC leafmakerbtc)" = "$OLD" ] && [ "$(version 127.0.0.1:9978)" = old ] || fail "run 12: BTC not back on OLD"
+[ "$(head_of $MAIN leafmaker)" = "$OLD" ] || fail "run 12: MAIN moved"
+tail -n +"$((hist_before + 1))" /root/deploy-leaf-makers/history | grep -q "back to $OLD" || fail "run 12: no history rollback line"
+no_pending || fail "run 12: pending marker left behind"
+echo "ok 12"
+
+echo "--- 13. unexpected set -e failure after checkout moves: EXIT trap puts checkout back"
+back_to_old
+hist_before=$(wc -l < /root/deploy-leaf-makers/history)
+touch /tmp/fail-execstart
+if run "$GOOD" 13; then
+  rm -f /tmp/fail-execstart; cat /tmp/run-13.log; fail "run 13 should stop"
+fi
+rm -f /tmp/fail-execstart
+grep -q 'unexpected failure' /tmp/run-13.log || { cat /tmp/run-13.log; fail "run 13: unexpected failure not logged"; }
+grep -q 'rolled back' /tmp/run-13.log || { cat /tmp/run-13.log; fail "run 13: not rolled back"; }
+[ "$(head_of $BTC leafmakerbtc)" = "$OLD" ] && [ "$(version 127.0.0.1:9978)" = old ] || fail "run 13: BTC not back on OLD"
+[ "$(head_of $MAIN leafmaker)" = "$OLD" ] || fail "run 13: MAIN moved"
+tail -n +"$((hist_before + 1))" /root/deploy-leaf-makers/history | grep -q "back to $OLD" || fail "run 13: no history rollback line"
+no_pending || fail "run 13: pending marker left behind"
+echo "ok 13"
+
+echo "--- 14. SIGTERM to deploy PID during sizing: interrupts promptly and rolls back via EXIT trap"
+back_to_old
+hist_before=$(wc -l < /root/deploy-leaf-makers/history)
+rm -f /tmp/hold-size /tmp/sizing-started
+echo "127.0.0.1:9978" > /tmp/hold-size
+setsid env SYSTEMCTL=fake-systemctl JOURNALCTL=fake-journalctl FLOOR="$OLD" LIBRARY="$LIB" SYNC_WAIT=8 UPKEEP_WAIT=12 POLL=1 COMMIT="$GOOD" bash /deploy.sh > /tmp/run-14.log 2>&1 &
+pid=$!
+wait_for_file /tmp/sizing-started 150 || { kill_bg "$pid"; cat /tmp/run-14.log; fail "run 14: BTC sizing did not start"; }
+t0=$(date +%s)
+kill -TERM "$pid" 2>/dev/null || true
+wait "$pid" 2>/dev/null || true
+elapsed=$(( $(date +%s) - t0 ))
+rm -f /tmp/hold-size /tmp/sizing-started
+[ "$elapsed" -lt 10 ] || { cat /tmp/run-14.log; fail "run 14: SIGTERM took ${elapsed}s instead of interrupting sizing promptly"; }
+grep -q 'interrupted (SIGTERM)' /tmp/run-14.log || { cat /tmp/run-14.log; fail "run 14: SIGTERM not named"; }
+grep -q 'rolled back' /tmp/run-14.log || { cat /tmp/run-14.log; fail "run 14: not rolled back"; }
+[ "$(head_of $BTC leafmakerbtc)" = "$OLD" ] && [ "$(version 127.0.0.1:9978)" = old ] || fail "run 14: BTC not back on OLD"
+tail -n +"$((hist_before + 1))" /root/deploy-leaf-makers/history | grep -q "back to $OLD" || fail "run 14: no history rollback line"
+no_pending || fail "run 14: pending marker left behind"
+echo "ok 14"
+
+echo "--- 15. malformed pending marker: refused loudly instead of silently skipping recovery"
+back_to_old
+runuser -u leafmakerbtc -- git -C "$BTC" checkout -q --detach "$GOOD"
+btc_key=$(printf '%s' "$BTC" | sha256sum | cut -c1-16)
+mkdir -p /root/deploy-leaf-makers/pending
+: > "/root/deploy-leaf-makers/pending/$btc_key.pending"
+if run "$GOOD" 15; then
+  rm -f "/root/deploy-leaf-makers/pending/$btc_key.pending"
+  cat /tmp/run-15.log; fail "run 15 should refuse malformed pending marker"
+fi
+rm -f "/root/deploy-leaf-makers/pending/$btc_key.pending"
+grep -q 'unreadable or malformed' /tmp/run-15.log || { cat /tmp/run-15.log; fail "run 15: malformed marker not named"; }
+echo "ok 15"
+
+echo "--- 16. deploying OLD (ALLOW_BACK=1) after interrupted OLD -> GOOD failure does not revert to GOOD"
+back_to_old
+rm -f /tmp/hold-size /tmp/sizing-started
+echo "127.0.0.1:9978" > /tmp/hold-size
+setsid env SYSTEMCTL=fake-systemctl JOURNALCTL=fake-journalctl FLOOR="$OLD" LIBRARY="$LIB" SYNC_WAIT=8 UPKEEP_WAIT=12 POLL=1 COMMIT="$GOOD" bash /deploy.sh > /tmp/run-16a.log 2>&1 &
+pid=$!
+wait_for_file /tmp/sizing-started 150 || { kill_bg "$pid"; cat /tmp/run-16a.log; fail "run 16a: BTC sizing did not start"; }
+kill_bg "$pid"
+rm -f /tmp/hold-size /tmp/sizing-started
+touch /tmp/fail-execstart
+if env ALLOW_BACK=1 SYSTEMCTL=fake-systemctl JOURNALCTL=fake-journalctl FLOOR="$OLD" LIBRARY="$LIB" SYNC_WAIT=8 UPKEEP_WAIT=12 POLL=1 COMMIT="$OLD" bash /deploy.sh > /tmp/run-16b.log 2>&1; then
+  rm -f /tmp/fail-execstart; cat /tmp/run-16b.log; fail "run 16b should stop"
+fi
+rm -f /tmp/fail-execstart
+[ "$(head_of $BTC leafmakerbtc)" = "$OLD" ] || { cat /tmp/run-16b.log; fail "run 16b: reversed rollback onto unfinished GOOD"; }
+no_pending && fail "run 16b: cleared pending marker despite failure"
+env ALLOW_BACK=1 SYSTEMCTL=fake-systemctl JOURNALCTL=fake-journalctl FLOOR="$OLD" LIBRARY="$LIB" SYNC_WAIT=8 UPKEEP_WAIT=12 POLL=1 COMMIT="$OLD" bash /deploy.sh > /tmp/run-16c.log 2>&1 || { cat /tmp/run-16c.log; fail "run 16c stopped"; }
+[ "$(head_of $BTC leafmakerbtc)" = "$OLD" ] && [ "$(version 127.0.0.1:9978)" = old ] || fail "run 16c: BTC not settled on OLD"
+no_pending || fail "run 16c: pending marker left behind"
+echo "ok 16"
 echo "PASS"
 IN
