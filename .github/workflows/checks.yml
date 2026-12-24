@@ -42,6 +42,8 @@ jobs:
         run: bin/deploy-web-wallet.test.sh
       - name: fee proxy
         run: python3 -I bitcoin-ark/fee-proxy.test.py
+      - name: staker fee distributor
+        run: python3 -I -m unittest discover -s staker-fees -v
       - name: Bitcoin ark refill guards (regtest Bitcoin Core)
         run: |
           v=28.1; f=bitcoin-$v-x86_64-linux-gnu.tar.gz

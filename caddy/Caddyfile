@@ -362,6 +362,14 @@ HTML {err.status_code}
 	# from the board service. handle_path strips the prefix, so the service sees
 	# "/" for the page and "/pools.json" for the feed.
 	redir /pools /pools/ permanent
+	handle /pools/economics.json {
+		header Access-Control-Allow-Origin *
+		header Cache-Control "public, max-age=15"
+		header Content-Type "application/json"
+		rewrite * /economics.json
+		root * /var/lib/seq-fee-distributor
+		file_server
+	}
 	handle_path /pools/* {
 		reverse_proxy 127.0.0.1:8091
 	}
