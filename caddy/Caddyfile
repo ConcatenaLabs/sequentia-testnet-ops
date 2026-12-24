@@ -363,7 +363,6 @@ HTML {err.status_code}
 	# "/" for the page and "/pools.json" for the feed.
 	redir /pools /pools/ permanent
 	handle /pools/economics.json {
-		header Access-Control-Allow-Origin *
 		header Cache-Control "public, max-age=15"
 		header Content-Type "application/json"
 		rewrite * /economics.json

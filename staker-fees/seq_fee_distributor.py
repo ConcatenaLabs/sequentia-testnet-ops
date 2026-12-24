@@ -257,11 +257,17 @@ def atomic_write_json(path: Path, payload: dict[str, Any], mode: int = 0o644) ->
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
     raw = json.dumps(payload, indent=2, sort_keys=False, allow_nan=False) + "\n"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(raw)
-        f.flush()
-        os.fsync(f.fileno())
-    os.chmod(tmp, mode)
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = -1
+            f.write(raw)
+            f.flush()
+            os.fsync(f.fileno())
+    finally:
+        if fd != -1:
+            os.close(fd)
     os.replace(tmp, path)
     try:
         dir_fd = os.open(str(path.parent), os.O_RDONLY)
@@ -807,8 +813,13 @@ def empty_state(now: float) -> dict[str, Any]:
             for sym in DEFAULT_ASSETS
         },
         "all_time_distributed_usd": {s: 0.0 for s in ACCRUAL_SOURCES},
+        "all_time_distributed_usd_by_asset": {
+            sym: {s: 0.0 for s in ACCRUAL_SOURCES}
+            for sym in DEFAULT_ASSETS
+        },
         "all_time_base_fees_atoms": {sym: 0 for sym in DEFAULT_ASSETS},
         "all_time_base_fees_usd": 0.0,
+        "all_time_base_fees_usd_by_asset": {sym: 0.0 for sym in DEFAULT_ASSETS},
         "base_fee_events": [],
         "drips": [],
     }
@@ -819,7 +830,14 @@ def empty_state(now: float) -> dict[str, Any]:
 def ensure_state_shape(state: dict[str, Any], now: float) -> dict[str, Any]:
     if not isinstance(state, dict):
         raise StateCorruptionError("state root must be a JSON object")
-    for req_dict in ("pending", "all_time_distributed_atoms", "all_time_distributed_usd", "all_time_accrued_atoms"):
+    for req_dict in (
+        "pending",
+        "all_time_distributed_atoms",
+        "all_time_distributed_usd",
+        "all_time_distributed_usd_by_asset",
+        "all_time_base_fees_usd_by_asset",
+        "all_time_accrued_atoms",
+    ):
         if req_dict in state and not isinstance(state[req_dict], dict):
             raise StateCorruptionError(f"state field {req_dict!r} must be an object")
     for req_list in ("drips", "seen_trade_ids", "seen_levo_ids", "accrual_events", "base_fee_events"):
@@ -830,6 +848,9 @@ def ensure_state_shape(state: dict[str, Any], now: float) -> dict[str, Any]:
             v = state[num_field]
             if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) or float(v) < 0:
                 raise StateCorruptionError(f"state field {num_field!r} must be a non-negative finite number")
+
+    had_dist_usd_by_asset = "all_time_distributed_usd_by_asset" in state
+    had_base_usd_by_asset = "all_time_base_fees_usd_by_asset" in state
 
     base = empty_state(now)
     for k, v in base.items():
@@ -851,9 +872,22 @@ def ensure_state_shape(state: dict[str, Any], now: float) -> dict[str, Any]:
         state["all_time_accrued_atoms"].setdefault(sym, {s: 0 for s in ACCRUAL_SOURCES})
         state["all_time_distributed_atoms"].setdefault(sym, {s: 0 for s in ACCRUAL_SOURCES})
         state["all_time_base_fees_atoms"].setdefault(sym, 0)
+        dmap = state["all_time_distributed_usd_by_asset"].setdefault(sym, {s: 0.0 for s in ACCRUAL_SOURCES})
+        if not isinstance(dmap, dict):
+            raise StateCorruptionError(f"state.all_time_distributed_usd_by_asset[{sym!r}] must be an object")
+        bval = state["all_time_base_fees_usd_by_asset"].setdefault(sym, 0.0)
+        if isinstance(bval, bool) or not isinstance(bval, (int, float)) or not math.isfinite(float(bval)) or float(bval) < 0:
+            raise StateCorruptionError(
+                f"state.all_time_base_fees_usd_by_asset[{sym!r}] must be a non-negative finite number"
+            )
         for s in ACCRUAL_SOURCES:
             state["all_time_accrued_atoms"][sym].setdefault(s, 0)
             state["all_time_distributed_atoms"][sym].setdefault(s, 0)
+            uval = dmap.setdefault(s, 0.0)
+            if isinstance(uval, bool) or not isinstance(uval, (int, float)) or not math.isfinite(float(uval)) or float(uval) < 0:
+                raise StateCorruptionError(
+                    f"state.all_time_distributed_usd_by_asset[{sym!r}][{s!r}] must be a non-negative finite number"
+                )
     for s in ACCRUAL_SOURCES:
         val = state["all_time_distributed_usd"].setdefault(s, 0.0)
         if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or float(val) < 0:
@@ -863,6 +897,23 @@ def ensure_state_shape(state: dict[str, Any], now: float) -> dict[str, Any]:
             raise StateCorruptionError("drip entry must be an object")
         if "status" not in d:
             d["status"] = "confirmed" if d.get("confirmed") else "sent"
+        if not had_dist_usd_by_asset and d.get("status") in ("sending", "sent", "confirmed"):
+            dsym = str(d.get("asset") or "")
+            if dsym in DRIPPABLE_SEQUENTIA_ASSETS:
+                for s, u in (d.get("sources") or {}).items():
+                    if s in ACCRUAL_SOURCES:
+                        state["all_time_distributed_usd_by_asset"][dsym][s] = (
+                            float(state["all_time_distributed_usd_by_asset"][dsym].get(s, 0.0)) + float(u or 0.0)
+                        )
+    if not had_base_usd_by_asset:
+        for ev in state.get("base_fee_events") or []:
+            if not isinstance(ev, dict):
+                continue
+            esym = str(ev.get("asset") or "")
+            if esym in DRIPPABLE_SEQUENTIA_ASSETS:
+                state["all_time_base_fees_usd_by_asset"][esym] = (
+                    float(state["all_time_base_fees_usd_by_asset"].get(esym, 0.0)) + float(ev.get("usd") or 0.0)
+                )
     try:
         BP.NativeBtcPayoutManager.validate_state(state)
     except ValueError as e:
@@ -1389,6 +1440,10 @@ class FeeDistributor:
                 self.state["all_time_distributed_usd"][s] = max(
                     0.0, float(self.state["all_time_distributed_usd"].get(s, 0.0)) - usd_part
                 )
+                if sym in self.state["all_time_distributed_usd_by_asset"]:
+                    self.state["all_time_distributed_usd_by_asset"][sym][s] = max(
+                        0.0, float(self.state["all_time_distributed_usd_by_asset"][sym].get(s, 0.0)) - usd_part
+                    )
         self._unlock_inputs(list(rec.get("inputs") or []))
         rec["status"] = new_status
         rec["confirmed"] = False
@@ -1663,6 +1718,7 @@ class FeeDistributor:
             prev_pending = dict(pending_map)
             prev_dist_atoms = dict(self.state["all_time_distributed_atoms"][sym])
             prev_dist_usd = dict(self.state["all_time_distributed_usd"])
+            prev_dist_usd_by_asset = dict(self.state["all_time_distributed_usd_by_asset"][sym])
             prev_last_drip_at = self.state.get("last_drip_at", 0.0)
 
             for s, deb in source_debit.items():
@@ -1672,8 +1728,12 @@ class FeeDistributor:
                 self.state["all_time_distributed_atoms"][sym][s] = (
                     int(self.state["all_time_distributed_atoms"][sym].get(s, 0)) + deb
                 )
+                usd_part = float((Decimal(deb) / COIN_DEC) * price_dec)
                 self.state["all_time_distributed_usd"][s] = (
-                    float(self.state["all_time_distributed_usd"].get(s, 0.0)) + float((Decimal(deb) / COIN_DEC) * price_dec)
+                    float(self.state["all_time_distributed_usd"].get(s, 0.0)) + usd_part
+                )
+                self.state["all_time_distributed_usd_by_asset"][sym][s] = (
+                    float(self.state["all_time_distributed_usd_by_asset"][sym].get(s, 0.0)) + usd_part
                 )
 
             rec = {
@@ -1702,6 +1762,7 @@ class FeeDistributor:
                 pending_map.update(prev_pending)
                 self.state["all_time_distributed_atoms"][sym] = prev_dist_atoms
                 self.state["all_time_distributed_usd"] = prev_dist_usd
+                self.state["all_time_distributed_usd_by_asset"][sym] = prev_dist_usd_by_asset
                 self.state["last_drip_at"] = prev_last_drip_at
                 if self.state["drips"] and self.state["drips"][-1] is rec:
                     self.state["drips"].pop()
@@ -1803,6 +1864,9 @@ class FeeDistributor:
                 self.state["all_time_base_fees_usd"] = (
                     float(self.state.get("all_time_base_fees_usd") or 0.0) + usd
                 )
+                self.state["all_time_base_fees_usd_by_asset"][sym] = (
+                    float(self.state["all_time_base_fees_usd_by_asset"].get(sym, 0.0)) + usd
+                )
                 self.state["base_fee_events"].append({
                     "ts": btime,
                     "height": h,
@@ -1873,21 +1937,42 @@ class FeeDistributor:
         staked_tvl_usd = staking["total_staked_tseq"] * tseq_price
         wallet_bals = self._wallet_balances()
         node_accepted = self._node_accepted_asset_ids()
+        btc_state = BP.NativeBtcPayoutManager.ensure_state(self.state)
 
         def window_stats(seconds: float | None) -> dict[str, Any]:
             cutoff = 0.0 if seconds is None else (now - seconds)
+            real_sources = (SOURCE_SEQDEX, SOURCE_LEVO_REAL)
             by_source_usd = {s: 0.0 for s in ACCRUAL_SOURCES}
             by_source_usd[SOURCE_BASE] = 0.0
             by_asset_atoms = {sym: 0 for sym in DEFAULT_ASSETS}
+            by_asset_usd = {sym: 0.0 for sym in DEFAULT_ASSETS}
+            real_by_asset_atoms = {sym: 0 for sym in DEFAULT_ASSETS}
+            real_by_asset_usd = {sym: 0.0 for sym in DEFAULT_ASSETS}
+            btc_l1_real_usd = 0.0
 
             if seconds is None:
-                for sym in DEFAULT_ASSETS:
+                for sym in DRIPPABLE_SEQUENTIA_ASSETS:
                     for s in ACCRUAL_SOURCES:
-                        by_asset_atoms[sym] += int(self.state["all_time_distributed_atoms"][sym].get(s, 0))
-                    by_asset_atoms[sym] += int(self.state["all_time_base_fees_atoms"].get(sym, 0))
-                for s in ACCRUAL_SOURCES:
-                    by_source_usd[s] = float(self.state["all_time_distributed_usd"].get(s, 0.0))
-                by_source_usd[SOURCE_BASE] = float(self.state.get("all_time_base_fees_usd") or 0.0)
+                        a = int(self.state["all_time_distributed_atoms"][sym].get(s, 0))
+                        u = float(self.state["all_time_distributed_usd_by_asset"][sym].get(s, 0.0))
+                        by_asset_atoms[sym] += a
+                        by_asset_usd[sym] += u
+                        by_source_usd[s] += u
+                        if s in real_sources:
+                            real_by_asset_atoms[sym] += a
+                            real_by_asset_usd[sym] += u
+                    base_a = int(self.state["all_time_base_fees_atoms"].get(sym, 0))
+                    base_u = float(self.state["all_time_base_fees_usd_by_asset"].get(sym, 0.0))
+                    by_asset_atoms[sym] += base_a
+                    by_asset_usd[sym] += base_u
+                    real_by_asset_atoms[sym] += base_a
+                    real_by_asset_usd[sym] += base_u
+                    by_source_usd[SOURCE_BASE] += base_u
+                if self.cfg.btc_payout_enabled:
+                    paid_sats = int(btc_state.get("all_time_paid_sats") or 0)
+                    if paid_sats > 0:
+                        btc_l1_real_usd = (paid_sats / COIN) * asset_usd_price("SBTC", prices)
+                        by_source_usd[SOURCE_SEQDEX] += btc_l1_real_usd
             else:
                 for d in self.state.get("drips") or []:
                     if d.get("status") not in ("sending", "sent", "confirmed"):
@@ -1895,27 +1980,66 @@ class FeeDistributor:
                     if float(d.get("ts") or 0) < cutoff:
                         continue
                     sym = d["asset"]
-                    if sym in by_asset_atoms:
-                        by_asset_atoms[sym] += int(d.get("atoms") or 0)
-                    for s, u in (d.get("sources") or {}).items():
+                    if sym not in DRIPPABLE_SEQUENTIA_ASSETS:
+                        continue
+                    by_asset_atoms[sym] += int(d.get("atoms") or 0)
+                    src_usd = d.get("sources") or {}
+                    src_atoms = d.get("sources_atoms")
+                    for s, u in src_usd.items():
                         if s in by_source_usd:
-                            by_source_usd[s] += float(u)
+                            uf = float(u)
+                            by_source_usd[s] += uf
+                            by_asset_usd[sym] += uf
+                    if isinstance(src_atoms, dict) and src_atoms:
+                        for s in real_sources:
+                            real_by_asset_atoms[sym] += int(src_atoms.get(s) or 0)
+                    else:
+                        tot_u = sum(float(v or 0.0) for v in src_usd.values())
+                        real_u = sum(float(src_usd.get(s) or 0.0) for s in real_sources)
+                        if tot_u > 0 and real_u > 0:
+                            real_by_asset_atoms[sym] += int(round(int(d.get("atoms") or 0) * (real_u / tot_u)))
+                    for s in real_sources:
+                        real_by_asset_usd[sym] += float(src_usd.get(s) or 0.0)
                 for ev in self.state.get("base_fee_events") or []:
                     if float(ev.get("ts") or 0) < cutoff:
                         continue
                     sym = ev["asset"]
-                    if sym in by_asset_atoms:
-                        by_asset_atoms[sym] += int(ev.get("atoms") or 0)
-                    by_source_usd[SOURCE_BASE] += float(ev.get("usd") or 0.0)
+                    if sym not in DRIPPABLE_SEQUENTIA_ASSETS:
+                        continue
+                    ev_atoms = int(ev.get("atoms") or 0)
+                    ev_usd = float(ev.get("usd") or 0.0)
+                    by_asset_atoms[sym] += ev_atoms
+                    by_asset_usd[sym] += ev_usd
+                    real_by_asset_atoms[sym] += ev_atoms
+                    real_by_asset_usd[sym] += ev_usd
+                    by_source_usd[SOURCE_BASE] += ev_usd
+                if self.cfg.btc_payout_enabled:
+                    btc_p = asset_usd_price("SBTC", prices)
+                    for b in btc_state.get("batches") or []:
+                        if b.get("status") not in ("sending", "sent", "confirmed"):
+                            continue
+                        if float(b.get("ts") or 0) < cutoff:
+                            continue
+                        b_usd = (
+                            float(b["usd_value"])
+                            if b.get("usd_value") is not None
+                            else (int(b.get("total_sats") or 0) / COIN) * btc_p
+                        )
+                        btc_l1_real_usd += b_usd
+                        by_source_usd[SOURCE_SEQDEX] += b_usd
 
             by_asset: dict[str, Any] = {}
+            real_by_asset: dict[str, Any] = {}
             for sym, info in DEFAULT_ASSETS.items():
-                amt = by_asset_atoms[sym] / COIN
-                p = asset_usd_price(sym, prices)
                 by_asset[sym] = {
                     "asset_id": info["asset_id"],
-                    "amount": round(amt, 8),
-                    "usd": round(amt * p, 6),
+                    "amount": round(by_asset_atoms[sym] / COIN, 8),
+                    "usd": round(by_asset_usd[sym], 6),
+                }
+                real_by_asset[sym] = {
+                    "asset_id": info["asset_id"],
+                    "amount": round(real_by_asset_atoms[sym] / COIN, 8),
+                    "usd": round(real_by_asset_usd[sym], 6),
                 }
 
             real_usd = (
@@ -1926,6 +2050,7 @@ class FeeDistributor:
             sim_usd = by_source_usd[SOURCE_LEVO_SIM]
             return {
                 "real_total_usd": round(real_usd, 6),
+                "btc_l1_real_usd": round(btc_l1_real_usd, 6),
                 "simulated_only_usd": round(sim_usd, 6),
                 "simulated_total_usd": round(real_usd + sim_usd, 6),
                 "by_source_usd": {
@@ -1935,34 +2060,72 @@ class FeeDistributor:
                     SOURCE_BASE: round(by_source_usd[SOURCE_BASE], 6),
                 },
                 "by_asset": by_asset,
+                "real_by_asset": real_by_asset,
             }
 
         def accrued_24h_stats() -> dict[str, Any]:
             cutoff = now - 86400
+            real_sources = (SOURCE_SEQDEX, SOURCE_LEVO_REAL)
             by_source = {s: 0.0 for s in ACCRUAL_SOURCES}
             by_source[SOURCE_BASE] = 0.0
             by_asset_atoms = {sym: 0 for sym in DEFAULT_ASSETS}
+            by_asset_usd = {sym: 0.0 for sym in DEFAULT_ASSETS}
+            real_by_asset_atoms = {sym: 0 for sym in DEFAULT_ASSETS}
+            real_by_asset_usd = {sym: 0.0 for sym in DEFAULT_ASSETS}
+            btc_l1_real_usd = 0.0
             for ev in self.state.get("accrual_events") or []:
                 if float(ev.get("ts") or 0) < cutoff:
                     continue
                 s = ev.get("source")
                 sym = ev.get("asset")
-                if s in by_source:
-                    by_source[s] += float(ev.get("usd") or 0.0)
-                if sym in by_asset_atoms:
-                    by_asset_atoms[sym] += int(ev.get("atoms") or 0)
+                ev_atoms = int(ev.get("atoms") or 0)
+                ev_usd = float(ev.get("usd") or 0.0)
+                if sym == "SBTC":
+                    # Only include BTC-leg fees in real totals / APY when BTC L1 payout is enabled.
+                    if not self.cfg.btc_payout_enabled:
+                        continue
+                    if s in by_source:
+                        by_source[s] += ev_usd
+                    by_asset_atoms[sym] += ev_atoms
+                    by_asset_usd[sym] += ev_usd
+                    if s in real_sources:
+                        real_by_asset_atoms[sym] += ev_atoms
+                        real_by_asset_usd[sym] += ev_usd
+                        btc_l1_real_usd += ev_usd
+                elif sym in DRIPPABLE_SEQUENTIA_ASSETS:
+                    if s in by_source:
+                        by_source[s] += ev_usd
+                    by_asset_atoms[sym] += ev_atoms
+                    by_asset_usd[sym] += ev_usd
+                    if s in real_sources:
+                        real_by_asset_atoms[sym] += ev_atoms
+                        real_by_asset_usd[sym] += ev_usd
             for ev in self.state.get("base_fee_events") or []:
                 if float(ev.get("ts") or 0) < cutoff:
                     continue
-                by_source[SOURCE_BASE] += float(ev.get("usd") or 0.0)
                 sym = ev.get("asset")
-                if sym in by_asset_atoms:
-                    by_asset_atoms[sym] += int(ev.get("atoms") or 0)
+                if sym not in DRIPPABLE_SEQUENTIA_ASSETS:
+                    continue
+                ev_atoms = int(ev.get("atoms") or 0)
+                ev_usd = float(ev.get("usd") or 0.0)
+                by_source[SOURCE_BASE] += ev_usd
+                by_asset_atoms[sym] += ev_atoms
+                by_asset_usd[sym] += ev_usd
+                real_by_asset_atoms[sym] += ev_atoms
+                real_by_asset_usd[sym] += ev_usd
             by_asset = {
                 sym: {
                     "asset_id": DEFAULT_ASSETS[sym]["asset_id"],
                     "amount": round(by_asset_atoms[sym] / COIN, 8),
-                    "usd": round((by_asset_atoms[sym] / COIN) * asset_usd_price(sym, prices), 6),
+                    "usd": round(by_asset_usd[sym], 6),
+                }
+                for sym in DEFAULT_ASSETS
+            }
+            real_by_asset = {
+                sym: {
+                    "asset_id": DEFAULT_ASSETS[sym]["asset_id"],
+                    "amount": round(real_by_asset_atoms[sym] / COIN, 8),
+                    "usd": round(real_by_asset_usd[sym], 6),
                 }
                 for sym in DEFAULT_ASSETS
             }
@@ -1970,10 +2133,12 @@ class FeeDistributor:
             sim_usd = by_source[SOURCE_LEVO_SIM]
             return {
                 "real_total_usd": round(real_usd, 6),
+                "btc_l1_real_usd": round(btc_l1_real_usd, 6),
                 "simulated_only_usd": round(sim_usd, 6),
                 "simulated_total_usd": round(real_usd + sim_usd, 6),
                 "by_source_usd": {k: round(v, 6) for k, v in by_source.items()},
                 "by_asset": by_asset,
+                "real_by_asset": real_by_asset,
             }
 
         w24 = window_stats(86400)
@@ -1988,14 +2153,19 @@ class FeeDistributor:
 
         pending_by_asset: dict[str, Any] = {}
         pending_total_usd = 0.0
+        pending_real_total_usd = 0.0
+        real_sources = (SOURCE_SEQDEX, SOURCE_LEVO_REAL)
         for sym in DRIPPABLE_SEQUENTIA_ASSETS:
             info = DEFAULT_ASSETS[sym]
             aid = info["asset_id"].lower()
             pmap = self.state["pending"][sym]
             patoms = sum(max(0, int(pmap.get(s, 0))) for s in ACCRUAL_SOURCES)
+            real_patoms = sum(max(0, int(pmap.get(s, 0))) for s in real_sources)
             p = asset_usd_price(sym, prices)
             pusd = (patoms / COIN) * p
+            real_pusd = (real_patoms / COIN) * p
             pending_total_usd += pusd
+            pending_real_total_usd += real_pusd
             status = self._asset_status.get(sym)
             if not status:
                 if aid not in whitelisted_ids:
@@ -2010,6 +2180,9 @@ class FeeDistributor:
                 "asset_id": info["asset_id"],
                 "amount": round(patoms / COIN, 8),
                 "usd": round(pusd, 6),
+                "real_atoms": real_patoms,
+                "real_amount": round(real_patoms / COIN, 8),
+                "real_usd": round(real_pusd, 6),
                 "by_source_atoms": {s: int(pmap.get(s, 0)) for s in ACCRUAL_SOURCES},
                 "wallet_balance": wallet_bals.get(sym, 0.0),
                 "wallet_balance_usd": round(wallet_bals.get(sym, 0.0) * p, 2),
@@ -2019,12 +2192,11 @@ class FeeDistributor:
             }
 
         global_24h_usd, asset_24h_usd, asset_24h_atoms = self.rolling_24h_drip_totals(now)
-        # Strip raw_hex from public status/economics output.
+        # Strip raw_hex from status output.
         recent_drips = [
             {k: v for k, v in d.items() if k != "raw_hex"}
             for d in reversed((self.state.get("drips") or [])[-MAX_RECENT_DRIPS:])
         ]
-        btc_state = BP.NativeBtcPayoutManager.ensure_state(self.state)
         recent_btc_batches = [
             {k: v for k, v in b.items() if k != "raw_hex"}
             for b in reversed((btc_state.get("batches") or [])[-10:])
@@ -2064,6 +2236,7 @@ class FeeDistributor:
             "accrued_24h": acc24,
             "pending": {
                 "total_usd": round(pending_total_usd, 6),
+                "real_total_usd": round(pending_real_total_usd, 6),
                 "by_asset": pending_by_asset,
             },
             "btc_l1_payout": {
@@ -2158,16 +2331,196 @@ class FeeDistributor:
                     )
 
             status = self.build_status(whitelisted_ids, prices, pools_payload=pools_payload, now=now)
+            public_economics = build_public_economics(status)
             if not self.cfg.dry_run:
-                atomic_write_json(self.cfg.status_path, status, mode=0o644)
-                if self.cfg.economics_path != self.cfg.status_path:
-                    atomic_write_json(self.cfg.economics_path, status, mode=0o644)
+                if self.cfg.status_path != self.cfg.economics_path:
+                    atomic_write_json(self.cfg.status_path, status, mode=0o600)
+                atomic_write_json(self.cfg.economics_path, public_economics, mode=0o644)
             return status
         finally:
             if self.cfg.dry_run and saved_state is not None:
                 self.state = saved_state
                 self._seen_trades = saved_seen_t or set()
                 self._seen_levo = saved_seen_l or set()
+
+
+def build_public_economics(status: dict[str, Any]) -> dict[str, Any]:
+    """Build a strictly allowlisted public-safe economics payload from internal status.
+
+    Excludes internal wallet names, UTXO outpoints, wallet balances, raw error
+    messages, raw transaction hex, and non-public asset keys.
+    """
+    public_assets = DRIPPABLE_SEQUENTIA_ASSETS
+    all_source_keys = (SOURCE_SEQDEX, SOURCE_LEVO_REAL, SOURCE_LEVO_SIM, SOURCE_BASE)
+
+    def _sanitize_asset_map(raw_map: Any) -> dict[str, Any]:
+        src = raw_map if isinstance(raw_map, dict) else {}
+        out: dict[str, Any] = {}
+        for sym in public_assets:
+            entry = src.get(sym)
+            if not isinstance(entry, dict):
+                continue
+            out[sym] = {
+                "asset_id": str(entry.get("asset_id") or DEFAULT_ASSETS[sym]["asset_id"]),
+                "amount": float(entry.get("amount") or 0.0),
+                "usd": float(entry.get("usd") or 0.0),
+            }
+        return out
+
+    def _sanitize_window(raw_win: Any) -> dict[str, Any]:
+        w = raw_win if isinstance(raw_win, dict) else {}
+        src_usd = w.get("by_source_usd") if isinstance(w.get("by_source_usd"), dict) else {}
+        return {
+            "real_total_usd": float(w.get("real_total_usd") or 0.0),
+            "btc_l1_real_usd": float(w.get("btc_l1_real_usd") or 0.0),
+            "simulated_only_usd": float(w.get("simulated_only_usd") or 0.0),
+            "simulated_total_usd": float(w.get("simulated_total_usd") or 0.0),
+            "by_source_usd": {k: float(src_usd.get(k) or 0.0) for k in all_source_keys},
+            "by_asset": _sanitize_asset_map(w.get("by_asset")),
+            "real_by_asset": _sanitize_asset_map(w.get("real_by_asset")),
+        }
+
+    stk = status.get("staking") if isinstance(status.get("staking"), dict) else {}
+    real_apy = status.get("real_apy_pct") if isinstance(status.get("real_apy_pct"), dict) else {}
+    brk = real_apy.get("breakdown_24h") if isinstance(real_apy.get("breakdown_24h"), dict) else {}
+    sim_apy = status.get("simulated_total_apy_pct") if isinstance(status.get("simulated_total_apy_pct"), dict) else {}
+    dist = status.get("distributed") if isinstance(status.get("distributed"), dict) else {}
+    pend = status.get("pending") if isinstance(status.get("pending"), dict) else {}
+    pend_assets_in = pend.get("by_asset") if isinstance(pend.get("by_asset"), dict) else {}
+
+    pending_by_asset: dict[str, Any] = {}
+    for sym in public_assets:
+        entry = pend_assets_in.get(sym)
+        if not isinstance(entry, dict):
+            continue
+        pending_by_asset[sym] = {
+            "asset_id": str(entry.get("asset_id") or DEFAULT_ASSETS[sym]["asset_id"]),
+            "amount": float(entry.get("amount") or 0.0),
+            "usd": float(entry.get("usd") or 0.0),
+            "real_atoms": int(entry.get("real_atoms") or 0),
+            "real_amount": float(entry.get("real_amount") or 0.0),
+            "real_usd": float(entry.get("real_usd") or 0.0),
+            "whitelisted": bool(entry.get("whitelisted")),
+            "node_fee_accepted": bool(entry.get("node_fee_accepted")),
+            "drip_status": str(entry.get("drip_status") or "unknown"),
+        }
+
+    recent_drips: list[dict[str, Any]] = []
+    for d in status.get("recent_drips") or []:
+        if not isinstance(d, dict):
+            continue
+        sym = str(d.get("asset") or "")
+        if sym not in public_assets:
+            continue
+        d_sources = d.get("sources") if isinstance(d.get("sources"), dict) else {}
+        safe_sources = {k: float(v) for k, v in d_sources.items() if k in ACCRUAL_SOURCES}
+        usd_val = float(d.get("usd_value") or 0.0)
+        recent_drips.append({
+            "ts": d.get("ts"),
+            "txid": d.get("txid"),
+            "status": d.get("status"),
+            "confirmed": bool(d.get("confirmed") or d.get("status") == "confirmed"),
+            "asset": sym,
+            "atoms": int(d.get("atoms") or 0),
+            "amount": float(d.get("amount") or 0.0),
+            "usd_value": usd_val,
+            "usd": usd_val,
+            "blockheight": d.get("blockheight"),
+            "sources": safe_sources,
+            "simulated": float(safe_sources.get(SOURCE_LEVO_SIM) or 0.0) > 0.0,
+        })
+
+    btc_in = status.get("btc_l1_payout") if isinstance(status.get("btc_l1_payout"), dict) else {}
+    btc_caps = btc_in.get("caps") if isinstance(btc_in.get("caps"), dict) else {}
+    recent_batches: list[dict[str, Any]] = []
+    for b in btc_in.get("recent_batches") or []:
+        if not isinstance(b, dict):
+            continue
+        recent_batches.append({
+            "ts": b.get("ts"),
+            "txid": b.get("txid"),
+            "status": b.get("status"),
+            "total_sats": int(b.get("total_sats") or 0),
+            "fee_sats": int(b.get("fee_sats") or 0),
+            "recipient_count": int(b.get("recipient_count") or 0),
+            "blockheight": b.get("blockheight"),
+        })
+
+    caps_in = status.get("caps") if isinstance(status.get("caps"), dict) else {}
+
+    def _filter_asset_nums(raw_map: Any) -> dict[str, float]:
+        src = raw_map if isinstance(raw_map, dict) else {}
+        return {sym: float(src[sym]) for sym in public_assets if sym in src}
+
+    return {
+        "generated_at": int(status.get("generated_at") or 0),
+        "started_at": int(status.get("started_at") or 0),
+        "mode": str(status.get("mode") or "multi-asset-block-fee-drip"),
+        "price_status": "ok" if status.get("price_status") == "ok" else "degraded",
+        "staking": {
+            "height": int(stk.get("height") or 0),
+            "total_staked_tseq": float(stk.get("total_staked_tseq") or 0.0),
+            "declared_pools": int(stk.get("declared_pools") or 0),
+            "stakers": int(stk.get("stakers") or 0),
+            "tseq_price_usd": float(stk.get("tseq_price_usd") or 0.0),
+            "staked_tvl_usd": float(stk.get("staked_tvl_usd") or 0.0),
+        },
+        "real_apy_pct": {
+            "distributed_24h": float(real_apy.get("distributed_24h") or 0.0),
+            "distributed_7d": float(real_apy.get("distributed_7d") or 0.0),
+            "accrued_24h_run_rate": float(real_apy.get("accrued_24h_run_rate") or 0.0),
+            "breakdown_24h": {
+                SOURCE_SEQDEX: float(brk.get(SOURCE_SEQDEX) or 0.0),
+                SOURCE_LEVO_REAL: float(brk.get(SOURCE_LEVO_REAL) or 0.0),
+                SOURCE_BASE: float(brk.get(SOURCE_BASE) or 0.0),
+            },
+        },
+        "simulated_total_apy_pct": {
+            "distributed_24h": float(sim_apy.get("distributed_24h") or 0.0),
+            "distributed_7d": float(sim_apy.get("distributed_7d") or 0.0),
+            "accrued_24h_run_rate": float(sim_apy.get("accrued_24h_run_rate") or 0.0),
+            "levo_simulated_component_24h": float(sim_apy.get("levo_simulated_component_24h") or 0.0),
+        },
+        "distributed": {
+            "24h": _sanitize_window(dist.get("24h")),
+            "7d": _sanitize_window(dist.get("7d")),
+            "all_time": _sanitize_window(dist.get("all_time")),
+        },
+        "accrued_24h": _sanitize_window(status.get("accrued_24h")),
+        "pending": {
+            "total_usd": float(pend.get("total_usd") or 0.0),
+            "real_total_usd": float(pend.get("real_total_usd") or 0.0),
+            "by_asset": pending_by_asset,
+        },
+        "btc_l1_payout": {
+            "enabled": bool(btc_in.get("enabled")),
+            "pending_sats": int(btc_in.get("pending_sats") or 0),
+            "unpayable_sats": int(btc_in.get("unpayable_sats") or 0),
+            "rollover_recipients": int(btc_in.get("rollover_recipients") or 0),
+            "rollover_sats": int(btc_in.get("rollover_sats") or 0),
+            "all_time_paid_sats": int(btc_in.get("all_time_paid_sats") or 0),
+            "all_time_fee_sats": int(btc_in.get("all_time_fee_sats") or 0),
+            "caps": {
+                "max_batch_sats": int(btc_caps.get("max_batch_sats") or 0),
+                "max_day_sats": int(btc_caps.get("max_day_sats") or 0),
+                "max_batch_fee_sats": int(btc_caps.get("max_batch_fee_sats") or 0),
+                "min_recipient_sats": int(btc_caps.get("min_recipient_sats") or 0),
+                "used_24h_sats": int(btc_caps.get("used_24h_sats") or 0),
+            },
+            "recent_batches": recent_batches,
+        },
+        "caps": {
+            "max_drip_per_tx_usd": float(caps_in.get("max_drip_per_tx_usd") or 0.0),
+            "max_daily_per_asset_usd": float(caps_in.get("max_daily_per_asset_usd") or 0.0),
+            "max_daily_global_usd": float(caps_in.get("max_daily_global_usd") or 0.0),
+            "native_tx_caps": _filter_asset_nums(caps_in.get("native_tx_caps")),
+            "native_day_caps": _filter_asset_nums(caps_in.get("native_day_caps")),
+            "used_24h_global_usd": float(caps_in.get("used_24h_global_usd") or 0.0),
+            "used_24h_by_asset_usd": _filter_asset_nums(caps_in.get("used_24h_by_asset_usd")),
+            "used_24h_by_asset_native": _filter_asset_nums(caps_in.get("used_24h_by_asset_native")),
+        },
+        "recent_drips": recent_drips,
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
