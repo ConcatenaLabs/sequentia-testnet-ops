@@ -54,6 +54,10 @@ in block coinbase outputs:
   with exit `78`, verifies `ismine == true` and `iswatchonly != true` on every
   change address, verifies Bitcoin `getwalletinfo()["walletname"]`, holds an
   exclusive `fcntl.flock`, and keeps `--dry-run` strictly read-only.
+- **Sanitized public feed:** Full operator diagnostics write to `status.json`
+  (`0600`), while `economics.json` (`0644`) is built via a strict allowlist
+  (`build_public_economics`) that omits internal wallet names, UTXO outpoints,
+  wallet balances, raw price-feed errors, and non-public asset keys.
 
 ## Testing
 

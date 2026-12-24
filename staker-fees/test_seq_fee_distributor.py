@@ -1056,6 +1056,275 @@ class FeeDistributorTests(unittest.TestCase):
             dist.ingest_levo_sales(ALL_WHITELIST, prices, now=now + 30)
             self.assertEqual(rpc.getrawtx_calls.count(tx_sbtc), 1)
 
+    # --- Public economics.json sanitization & real_by_asset consistency ---
+
+    def test_public_economics_sanitization_and_real_by_asset_totals(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            now = time.time()
+            usdx = D.DEFAULT_ASSETS["USDX"]["asset_id"]
+            gold = D.DEFAULT_ASSETS["GOLD"]["asset_id"]
+            sbtc = D.DEFAULT_ASSETS["SBTC"]["asset_id"]
+            ts_iso = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(now - 20))
+
+            # Include a real USDX trade, a real GOLD trade, and a BTC-leg trade.
+            (root / "trades.jsonl").write_text("\n".join([
+                json.dumps({"id": "pub-u", "pk": f"{usdx}/{usdx}", "ts": ts_iso,
+                            "size": 20_000 * D.COIN, "quote": 20_000 * D.COIN}),
+                json.dumps({"id": "pub-g", "pk": f"{usdx}/{gold}", "ts": ts_iso,
+                            "size": 36_238 * D.COIN, "quote": 10 * D.COIN}),
+                json.dumps({"id": "pub-b", "pk": f"{usdx}/BTC", "ts": ts_iso,
+                            "size": 4_713 * D.COIN, "quote": 10_000_000, "rail": "btc-gateway"}),
+            ]) + "\n", encoding="utf-8")
+
+            rpc = StubRPC(
+                utxos=[
+                    {"txid": "a1" * 32, "vout": 0, "asset": usdx, "amount": Decimal("500.0"), "confirmations": 5},
+                    {"txid": "a2" * 32, "vout": 0, "asset": gold, "amount": Decimal("5.0"), "confirmations": 5},
+                ],
+                accepted_assets=["USDX", "GOLD"],
+            )
+            cfg = self._base_cfg(root, {"SEQ_FEE_WALLET": "staker-fee-drip"})
+            dist = D.FeeDistributor(
+                cfg, rpc=rpc,
+                price_loader=lambda _u: make_prices_payload(now),
+                whitelist_loader=lambda _p: set(ALL_WHITELIST),
+            )
+            # Add a confirmed real+simulated mixed drip, a purely simulated drip,
+            # a real base fee event, a pending simulated balance, and a BTC batch with inputs/raw_hex.
+            dist.state["drips"].extend([
+                {
+                    "txid": "11" * 32,
+                    "status": "confirmed",
+                    "confirmed": True,
+                    "raw_hex": "deadbeef",
+                    "inputs": [{"txid": "aa" * 32, "vout": 0}],
+                    "asset": "USDX",
+                    "asset_id": usdx,
+                    "atoms": 18 * D.COIN,
+                    "amount": 18.0,
+                    "usd_value": 18.0,
+                    "sources": {D.SOURCE_SEQDEX: 10.0, D.SOURCE_LEVO_SIM: 8.0},
+                    "sources_atoms": {D.SOURCE_SEQDEX: 10 * D.COIN, D.SOURCE_LEVO_SIM: 8 * D.COIN},
+                    "ts": now - 60,
+                    "blockheight": 267010,
+                },
+                {
+                    "txid": "22" * 32,
+                    "status": "confirmed",
+                    "confirmed": True,
+                    "inputs": [{"txid": "bb" * 32, "vout": 1}],
+                    "asset": "GOLD",
+                    "asset_id": gold,
+                    "atoms": int(Decimal("0.005") * D.COIN),
+                    "amount": 0.005,
+                    "usd_value": 18.119,
+                    "sources": {D.SOURCE_SEQDEX: 18.119},
+                    "sources_atoms": {D.SOURCE_SEQDEX: int(Decimal("0.005") * D.COIN)},
+                    "ts": now - 45,
+                    "blockheight": 267011,
+                },
+                {
+                    "txid": "33" * 32,
+                    "status": "confirmed",
+                    "confirmed": True,
+                    "inputs": [{"txid": "cc" * 32, "vout": 2}],
+                    "asset": "USDX",
+                    "asset_id": usdx,
+                    "atoms": 12 * D.COIN,
+                    "amount": 12.0,
+                    "usd_value": 12.0,
+                    "sources": {D.SOURCE_LEVO_SIM: 12.0},
+                    "sources_atoms": {D.SOURCE_LEVO_SIM: 12 * D.COIN},
+                    "ts": now - 30,
+                    "blockheight": 267012,
+                },
+                {
+                    # Even if a legacy state contained an SBTC drip, public feed must filter it out.
+                    "txid": "44" * 32,
+                    "status": "confirmed",
+                    "confirmed": True,
+                    "asset": "SBTC",
+                    "asset_id": sbtc,
+                    "atoms": 1000,
+                    "amount": 0.00001,
+                    "usd_value": 0.47,
+                    "sources": {D.SOURCE_SEQDEX: 0.47},
+                    "ts": now - 25,
+                    "blockheight": 267013,
+                },
+            ])
+            dist.state["base_fee_events"].append({
+                "ts": now - 40, "height": 267011, "asset": "USDX", "atoms": int(Decimal("0.5") * D.COIN), "usd": 0.5,
+            })
+            # Populate historical all_time per-asset USD matching the drips + base fee above
+            # so all_time reconciliation can be verified even after a GOLD spot price move!
+            dist.state["all_time_distributed_atoms"]["USDX"][D.SOURCE_SEQDEX] = 10 * D.COIN
+            dist.state["all_time_distributed_atoms"]["USDX"][D.SOURCE_LEVO_SIM] = 20 * D.COIN
+            dist.state["all_time_distributed_atoms"]["GOLD"][D.SOURCE_SEQDEX] = int(Decimal("0.005") * D.COIN)
+            dist.state["all_time_distributed_usd"][D.SOURCE_SEQDEX] = 28.119
+            dist.state["all_time_distributed_usd"][D.SOURCE_LEVO_SIM] = 20.0
+            dist.state["all_time_distributed_usd_by_asset"]["USDX"][D.SOURCE_SEQDEX] = 10.0
+            dist.state["all_time_distributed_usd_by_asset"]["USDX"][D.SOURCE_LEVO_SIM] = 20.0
+            dist.state["all_time_distributed_usd_by_asset"]["GOLD"][D.SOURCE_SEQDEX] = 18.119
+            dist.state["all_time_base_fees_atoms"]["USDX"] = int(Decimal("0.5") * D.COIN)
+            dist.state["all_time_base_fees_usd"] = 0.5
+            dist.state["all_time_base_fees_usd_by_asset"]["USDX"] = 0.5
+            dist.state["pending"]["USDX"][D.SOURCE_SEQDEX] = 4 * D.COIN
+            dist.state["pending"]["USDX"][D.SOURCE_LEVO_SIM] = 9 * D.COIN
+            dist.state["last_drip_at"] = now
+            dist.state["btc_payout"]["all_time_paid_sats"] = 50_000
+            dist.state["btc_payout"]["batches"].append({
+                "txid": "55" * 32,
+                "status": "confirmed",
+                "raw_hex": "cafebabe",
+                "inputs": [{"txid": "dd" * 32, "vout": 0}],
+                "outputs": {"tb1qsecretrecipient00000000000000000000000": 50_000},
+                "total_sats": 50_000,
+                "fee_sats": 4_000,
+                "recipient_count": 1,
+                "ts": now - 100,
+                "blockheight": 88888,
+            })
+
+            dist.run_once(force_drip=False, now=now)
+
+            # Internal status.json is 0600; public economics.json is 0644.
+            status_mode = (root / "state" / "status.json").stat().st_mode & 0o777
+            econ_mode = (root / "state" / "economics.json").stat().st_mode & 0o777
+            self.assertEqual(status_mode, 0o600)
+            self.assertEqual(econ_mode, 0o644)
+
+            # Re-run with a shifted GOLD price ($3623.80 -> $4200.00, within 2x jump bound)
+            # to prove all_time real_by_asset uses historical USD and never drifts!
+            dist.price_loader = lambda _u: make_prices_payload(now + 5, overrides={"GOLD": "4200.0"})
+            dist.run_once(force_drip=False, now=now + 5)
+
+            econ_raw = (root / "state" / "economics.json").read_text(encoding="utf-8")
+            econ = json.loads(econ_raw)
+
+            # ZERO forbidden internal fields/strings anywhere in public economics.json!
+            for forbidden in (
+                "SBTC",
+                "staker-fee-btc",
+                "staker-fee-drip",
+                '"inputs"',
+                '"wallet_balance"',
+                '"wallet_balance_usd"',
+                '"wallet"',
+                '"raw_hex"',
+                '"outputs"',
+                "tb1qsecretrecipient",
+                "error:",
+            ):
+                self.assertNotIn(forbidden, econ_raw, f"forbidden token {forbidden} leaked into economics.json")
+
+            # Reconcile sum(real_by_asset) + btc_l1_real_usd == real_total_usd across ALL FOUR windows!
+            for label, win in (
+                ("distributed.24h", econ["distributed"]["24h"]),
+                ("distributed.7d", econ["distributed"]["7d"]),
+                ("distributed.all_time", econ["distributed"]["all_time"]),
+                ("accrued_24h", econ["accrued_24h"]),
+            ):
+                self.assertEqual(win["btc_l1_real_usd"], 0.0, f"{label}: BTC payout disabled so btc_l1_real_usd must be 0")
+                reconciled = sum(v["usd"] for v in win["real_by_asset"].values()) + win["btc_l1_real_usd"]
+                self.assertAlmostEqual(reconciled, win["real_total_usd"], places=5, msg=f"{label} reconciliation mismatch")
+
+            dist24 = econ["distributed"]["24h"]
+            # USDX real_by_asset = $10 (seqdex drip) + $0.5 (base fee) = $10.5 (simulated $8+$12 excluded!)
+            self.assertAlmostEqual(dist24["real_by_asset"]["USDX"]["usd"], 10.5, places=6)
+            self.assertAlmostEqual(dist24["real_by_asset"]["GOLD"]["usd"], 18.119, places=6)
+            self.assertAlmostEqual(dist24["simulated_only_usd"], 20.0, places=6)
+            # all_time GOLD stayed at historical $18.119 even though GOLD spot moved to $4200!
+            self.assertAlmostEqual(econ["distributed"]["all_time"]["real_by_asset"]["GOLD"]["usd"], 18.119, places=6)
+            # With BTC_PAYOUT_ENABLED=false, unpaid BTC-leg trade pub-b is NOT counted in accrued_24h.real_total_usd!
+            self.assertAlmostEqual(econ["accrued_24h"]["real_total_usd"], 10.0 + 18.119 + 0.5, places=5)
+
+            # Now verify BTC_PAYOUT_ENABLED=true: btc_l1_real_usd > 0 across windows,
+            # sum(real_by_asset) + btc_l1_real_usd == real_total_usd across ALL FOUR windows,
+            # AND STILL zero "SBTC" string anywhere in economics.json!
+            cfg_btc_on = self._base_cfg(root, {
+                "SEQ_FEE_WALLET": "staker-fee-drip",
+                "SEQ_FEE_STATE_DIR": str(root / "state-btc-on"),
+                "BTC_PAYOUT_ENABLED": "true",
+                "BTC_FEE_WALLET": "staker-fee-btc",
+            })
+            dist_btc = D.FeeDistributor(
+                cfg_btc_on, rpc=rpc, btc_rpc=StubBtcRPC(),
+                price_loader=lambda _u: make_prices_payload(now),
+                whitelist_loader=lambda _p: set(ALL_WHITELIST),
+            )
+            dist_btc.state["drips"] = list(dist.state["drips"])
+            dist_btc.state["base_fee_events"] = list(dist.state["base_fee_events"])
+            dist_btc.state["all_time_distributed_atoms"] = json.loads(json.dumps(dist.state["all_time_distributed_atoms"]))
+            dist_btc.state["all_time_distributed_usd"] = dict(dist.state["all_time_distributed_usd"])
+            dist_btc.state["all_time_distributed_usd_by_asset"] = json.loads(json.dumps(dist.state["all_time_distributed_usd_by_asset"]))
+            dist_btc.state["all_time_base_fees_atoms"] = dict(dist.state["all_time_base_fees_atoms"])
+            dist_btc.state["all_time_base_fees_usd"] = dist.state["all_time_base_fees_usd"]
+            dist_btc.state["all_time_base_fees_usd_by_asset"] = dict(dist.state["all_time_base_fees_usd_by_asset"])
+            dist_btc.state["last_drip_at"] = now
+            dist_btc.state["btc_payout"]["last_batch_at"] = now
+            dist_btc.state["btc_payout"]["all_time_paid_sats"] = 50_000
+            dist_btc.state["btc_payout"]["batches"] = list(dist.state["btc_payout"]["batches"])
+            dist_btc.run_once(force_drip=False, now=now)
+
+            econ_btc_raw = (root / "state-btc-on" / "economics.json").read_text(encoding="utf-8")
+            econ_btc = json.loads(econ_btc_raw)
+            self.assertNotIn("SBTC", econ_btc_raw)
+            self.assertNotIn("staker-fee-btc", econ_btc_raw)
+            for label, win in (
+                ("btc_on.distributed.24h", econ_btc["distributed"]["24h"]),
+                ("btc_on.distributed.7d", econ_btc["distributed"]["7d"]),
+                ("btc_on.distributed.all_time", econ_btc["distributed"]["all_time"]),
+                ("btc_on.accrued_24h", econ_btc["accrued_24h"]),
+            ):
+                self.assertGreater(win["btc_l1_real_usd"], 0.0, f"{label}: expected positive btc_l1_real_usd")
+                reconciled = sum(v["usd"] for v in win["real_by_asset"].values()) + win["btc_l1_real_usd"]
+                self.assertAlmostEqual(reconciled, win["real_total_usd"], places=5, msg=f"{label} reconciliation mismatch")
+            # Accrued 24h real_total_usd with BTC enabled is strictly higher than with BTC disabled.
+            self.assertGreater(econ_btc["accrued_24h"]["real_total_usd"], econ["accrued_24h"]["real_total_usd"])
+            self.assertGreater(
+                econ_btc["real_apy_pct"]["accrued_24h_run_rate"],
+                econ["real_apy_pct"]["accrued_24h_run_rate"],
+            )
+
+            # Pending exposes real_atoms / real_usd / real_total_usd excluding simulated Levo.
+            usdx_pend = econ["pending"]["by_asset"]["USDX"]
+            self.assertEqual(usdx_pend["real_atoms"], 14 * D.COIN)  # 4 initial + 10 from trade pub-u
+            self.assertAlmostEqual(usdx_pend["real_usd"], 14.0, places=6)
+            self.assertAlmostEqual(usdx_pend["usd"], 23.0, places=6)  # includes 9 simulated
+            self.assertAlmostEqual(
+                sum(v["real_usd"] for v in econ["pending"]["by_asset"].values()),
+                econ["pending"]["real_total_usd"],
+                places=6,
+            )
+
+            # recent_drips exposes public-safe fields including simulated bool, no SBTC or inputs.
+            self.assertEqual([d["txid"] for d in econ["recent_drips"]], ["33" * 32, "22" * 32, "11" * 32])
+            self.assertTrue(econ["recent_drips"][0]["simulated"])
+            self.assertFalse(econ["recent_drips"][1]["simulated"])
+            self.assertTrue(econ["recent_drips"][2]["simulated"])
+            self.assertEqual(econ["btc_l1_payout"]["recent_batches"][0]["txid"], "55" * 32)
+            self.assertEqual(econ["btc_l1_payout"]["recent_batches"][0]["fee_sats"], 4_000)
+
+            # Raw price-feed error strings (host/port/exception) MUST reduce strictly to "degraded".
+            def failing_prices(_u):
+                raise RuntimeError("http://127.0.0.1:8080/prices connection refused")
+
+            dist_err = D.FeeDistributor(
+                cfg, rpc=rpc,
+                price_loader=failing_prices,
+                whitelist_loader=lambda _p: set(ALL_WHITELIST),
+            )
+            internal_err = dist_err.run_once(force_drip=False, now=now + 5)
+            self.assertIn("127.0.0.1:8080", internal_err["price_status"])
+            econ_err_raw = (root / "state" / "economics.json").read_text(encoding="utf-8")
+            econ_err = json.loads(econ_err_raw)
+            self.assertEqual(econ_err["price_status"], "degraded")
+            self.assertNotIn("127.0.0.1", econ_err_raw)
+            self.assertNotIn("error:", econ_err_raw)
+            self.assertNotIn("refused", econ_err_raw)
+
 
 if __name__ == "__main__":
     unittest.main()
