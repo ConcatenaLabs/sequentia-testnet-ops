@@ -41,16 +41,243 @@ const ungrouped = (t) => (String(t).match(/(^|[^\d.,])\d{4,}(?=[.\s]|$)/g) || []
 const dashes = (t) => String(t).split('\n').filter((l) => /\S\s[—–]\s\S/.test(l)).map((l) => l.trim().slice(0, 100))
 const pickAsset = (sel, tk) => `(async()=>{const b=document.querySelector(${JSON.stringify(sel)}); if(!b) return false; b.click(); await new Promise(r=>setTimeout(r,500)); const i=document.querySelector('.swpop-search input'); if(!i) return false; i.value=${JSON.stringify(tk)}; i.dispatchEvent(new Event('input',{bubbles:true})); await new Promise(r=>setTimeout(r,400)); const o=[...document.querySelectorAll('.swpop [role=option]')].find(o=>((o.querySelector('.swopt-tk')||{}).firstChild||{}).textContent===${JSON.stringify(tk)}); if(!o){ i.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'})); return false } o.click(); await new Promise(r=>setTimeout(r,800)); return true})()`
 
+const LNADDR_DOMAIN = 'sequentiatestnet.com'
+const LNADDR_NAME_RE = /^[a-z0-9_-]{3,32}$/
+const LNADDR_REGISTER_RE = /\/lnaddr\/-\/register(?:[/?#]|$)/
+const LNADDR_MINE_RE = /\/lnaddr\/-\/mine(?:[/?#]|$)/
+
+// Extracts the lowercase bare name from `name@domain` (or `name` alone when `allowBare` is set).
+export function extractBareName (text, domain = LNADDR_DOMAIN, { allowBare = false } = {}) {
+  const s = String(text || '').trim().toLowerCase()
+  if (!s) return null
+  const suffix = '@' + String(domain || LNADDR_DOMAIN).toLowerCase()
+  let bare
+  if (s.endsWith(suffix)) bare = s.slice(0, -suffix.length)
+  else if (allowBare && !s.includes('@')) bare = s
+  else return null
+  return LNADDR_NAME_RE.test(bare) ? bare : null
+}
+
+// Tracks CDP Network events for the fresh wallet's payment-name requests so RCV-NAME can tell the
+// service's HTTP 429 rate limits apart from real failures and cleanup can wait briefly for any
+// in-flight registration to settle before querying /mine.
+export function createLnaddrTracker () {
+  const inFlight = new Set()
+  const waiters = new Set()
+  let registerStatus = null
+  let mineStatus = null
+  let register429Count = 0
+  let mine429Count = 0
+  let stopped = false
+
+  const notifyIdle = (ok = true) => {
+    if (ok && inFlight.size > 0) return
+    for (const fn of waiters) fn(ok)
+    waiters.clear()
+  }
+
+  return {
+    onEvent (m, sessionId) {
+      if (stopped || !m || (sessionId != null && m.sessionId !== sessionId)) return
+      const q = m.params || {}
+      if (m.method === 'Network.requestWillBeSent') {
+        const url = String((q.request && q.request.url) || '')
+        if (LNADDR_REGISTER_RE.test(url) && q.requestId) inFlight.add(q.requestId)
+      } else if (m.method === 'Network.responseReceived') {
+        const url = String((q.response && q.response.url) || '')
+        const status = Number(q.response && q.response.status)
+        if (!Number.isFinite(status)) return
+        if (LNADDR_REGISTER_RE.test(url)) {
+          registerStatus = status
+          if (status === 429) register429Count++
+        } else if (LNADDR_MINE_RE.test(url)) {
+          mineStatus = status
+          if (status === 429) mine429Count++
+        }
+      } else if (m.method === 'Network.loadingFinished' || m.method === 'Network.loadingFailed') {
+        if (q.requestId && inFlight.delete(q.requestId)) notifyIdle(true)
+      }
+    },
+    snapshot () {
+      return { registerStatus, mineStatus, register429Count, mine429Count, inFlightRegisters: inFlight.size }
+    },
+    waitForRegisterIdle (timeoutMs = 5_000) {
+      if (inFlight.size === 0) return Promise.resolve(!stopped)
+      if (timeoutMs <= 0) return Promise.resolve(false)
+      return new Promise((resolve) => {
+        const done = (ok) => { clearTimeout(t); waiters.delete(done); resolve(!!ok) }
+        const t = setTimeout(() => done(false), timeoutMs)
+        waiters.add(done)
+      })
+    },
+    stop () {
+      stopped = true
+      inFlight.clear()
+      notifyIdle(false)
+    },
+  }
+}
+
+// Classifies RCV-NAME: PASS when the QR holds a valid lowercase `name@domain` under 100 chars,
+// SKIP when the service is rate-limiting this /24 (HTTP 429 / `#nameBox[data-refused=busy]`),
+// FAIL for any real error (5xx, 400, 403, 409, unreachable, or registered name not shown).
+export function classifyNameCheck ({ qr = '', domain = LNADDR_DOMAIN, refused = '', tip = '', registerStatus = null, mineStatus = null } = {}) {
+  const dom = String(domain || LNADDR_DOMAIN).toLowerCase()
+  const t = String(qr || '').trim()
+  const bare = extractBareName(t, dom)
+  if (bare && t === `${bare}@${dom}` && t.length < 100) {
+    return { ok: true, detail: { qr: t, chars: t.length } }
+  }
+  const cleanTip = String(tip || '').trim()
+  const suffix = cleanTip ? ': ' + cleanTip : ''
+  // A non-429/non-409 register status (e.g. 500, 503, 403, 400, 200) overrides a stale `busy` flag.
+  const registerNonLimit = registerStatus != null && registerStatus !== 429 && registerStatus !== 409
+  if (registerStatus === 429 || (refused === 'busy' && !registerNonLimit)) {
+    const httpNote = registerStatus === 429 ? ' (HTTP 429)' : ''
+    return { skip: `the name service is limiting new names from this network${httpNote}${suffix}` }
+  }
+  if (mineStatus === 429 && registerStatus == null) {
+    return { skip: `the name service is limiting requests from this network (HTTP 429 on /lnaddr/-/mine)${suffix}` }
+  }
+  return { ok: false, detail: { qr: t, chars: t.length, refused, tip: cleanTip, registerStatus, mineStatus } }
+}
+
+// Releases any payment name currently held by this wallet's key via signed `/lnaddr/-/mine` and
+// signed `/lnaddr/-/release`. Never calls `/decline` when no name is held (that would spend the
+// network's new-name bucket and write a store row). Self-contained so it runs identically in Node
+// unit tests and serialized into the browser page during `finally` cleanup.
+export async function releasePaymentName ({
+  lsp,
+  domain = 'sequentiatestnet.com',
+  pub,
+  sign,
+  fetchFn = (...a) => fetch(...a),
+  fallbackName = null,
+  now = () => Date.now(),
+  sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)),
+  timeoutMs = 15_000,
+  retryDelayMs = 1_500,
+}) {
+  const base = String(lsp || '').replace(/\/$/, '')
+  const dom = String(domain || 'sequentiatestnet.com').toLowerCase()
+  const norm = (raw) => {
+    const s = String(raw || '').trim().toLowerCase()
+    const bare = s.endsWith('@' + dom) ? s.slice(0, -(dom.length + 1)) : s
+    return /^[a-z0-9_-]{3,32}$/.test(bare) ? bare : null
+  }
+  const deadline = now() + timeoutMs
+  const leftMs = () => Math.max(0, deadline - now())
+  const reqJson = async (url, init = {}) => {
+    let last = { ok: false, status: 0, json: null, error: 'timed out' }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const rem = leftMs()
+      if (rem <= 0) break
+      const ctl = typeof AbortController === 'function' ? new AbortController() : null
+      const timer = ctl ? setTimeout(() => ctl.abort(), Math.min(rem, 8_000)) : null
+      try {
+        const r = await fetchFn(url, { ...init, signal: ctl ? ctl.signal : undefined })
+        let j = null
+        try { j = await r.json() } catch {}
+        const err = (j && (j.error || j.reason)) || (!r.ok ? `HTTP ${r.status}` : !j ? 'invalid JSON response' : null)
+        last = { ok: r.ok, status: r.status, json: j, error: err }
+        if (r.status !== 429 && r.status < 500) return last
+      } catch (e) {
+        last = { ok: false, status: 0, json: null, error: String(e && e.message || e) }
+      } finally {
+        if (timer) clearTimeout(timer)
+      }
+      const wait = Math.min(retryDelayMs, leftMs())
+      if (attempt === 0 && wait > 0) await sleepFn(wait)
+    }
+    return last
+  }
+
+  // Digest shapes match lnaddr.js / tooling/lsp/lnaddr.mjs:
+  //   mine:    signedDigest('mine', domain, '-', pubkey, ts)
+  //   release: signedDigest('release', domain, name, ts)
+  const ts0 = Math.floor(now() / 1000)
+  const mineSig = sign('mine', dom, '-', pub, ts0)
+  const mine = await reqJson(`${base}/lnaddr/-/mine?pubkey=${encodeURIComponent(pub)}&ts=${ts0}&sig=${encodeURIComponent(mineSig)}`)
+  let target = null
+  if (mine.ok && mine.json && mine.json.ok) {
+    if (!mine.json.name) return { status: 'already-clean', declined: !!mine.json.declined, domain: dom }
+    target = norm(mine.json.name)
+    if (!target) return { status: 'error', domain: dom, error: `unexpected name from /mine: ${mine.json.name}` }
+  } else {
+    target = norm(fallbackName)
+    if (!target) return { status: 'error', domain: dom, statusCode: mine.status, error: `mine failed: ${mine.error}` }
+  }
+
+  const ts1 = Math.floor(now() / 1000)
+  const relSig = sign('release', dom, target, ts1)
+  const rel = await reqJson(`${base}/lnaddr/-/release`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ name: target, ts: ts1, sig: relSig }),
+  })
+  if (rel.ok && rel.json && rel.json.ok) return { status: 'released', name: target, domain: dom }
+  if (rel.status === 404) return { status: 'already-clean', name: target, domain: dom }
+  return { status: 'error', name: target, domain: dom, statusCode: rel.status, error: `release failed: ${rel.error}` }
+}
+
+// Runs in `finally` at the end of the fresh-wallet section so a failing or aborted run never leaves
+// a live payment name behind on the service. Never throws and never logs secrets.
+export async function cleanupFreshName ({ h, tracker = null, fallbackName = null, note = () => {}, timeoutMs = 20_000, settleMs = 5_000 }) {
+  let timer = null
+  try {
+    if (tracker && typeof tracker.waitForRegisterIdle === 'function') await tracker.waitForRegisterIdle(settleMs)
+    const innerTimeoutMs = Math.max(1_000, timeoutMs - 2_000)
+    const script = `(async()=>{
+      try{
+        let phrase = '';
+        try{ phrase = localStorage.getItem('swk.sequentia.mnemonic') || ''; }catch{ return { status: 'no-wallet' }; }
+        if(!phrase.trim()) return { status: 'no-wallet' };
+        const L = await import(new URL('lnaddr.js', location.href).href);
+        let k;
+        try{ k = L.nameKey(phrase); }catch{ return { status: 'error', error: 'nameKey failed' }; }
+        const lsp = (window.SEQ_LSP_URL || new URL('/lsp', location.href).href).replace(/\\/$/, '');
+        const domain = String(window.SEQ_LNADDR_DOMAIN || ${JSON.stringify(LNADDR_DOMAIN)}).toLowerCase();
+        const domFallback = ((document.querySelector('#nameAddr') || {}).textContent || '').trim() || (((document.querySelector('#qr') || { dataset: {} }).dataset.text) || '').trim();
+        const sign = (action, dom, name, ...fields) => L.signWith(k.priv, L.signedDigest(action, dom, name, ...fields));
+        return await (${releasePaymentName.toString()})({ lsp, domain, pub: k.pub, sign, fallbackName: ${JSON.stringify(fallbackName)} || domFallback, timeoutMs: ${JSON.stringify(innerTimeoutMs)} });
+      }catch(e){
+        return { status: 'error', error: 'cleanup script failed (' + String((e && e.name) || 'Error') + ')' };
+      }
+    })()`
+    const evalPromise = Promise.resolve().then(() => h.eval(script)).catch((e) => ({ status: 'error', error: String(e && e.message || e) }))
+    const res = await Promise.race([
+      evalPromise,
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve({ status: 'error', error: `cleanup timed out after ${timeoutMs}ms` }), timeoutMs)
+      }),
+    ])
+    if (res && res.status === 'released') note(`(cleanup: released fresh wallet payment name ${res.name}@${res.domain})`)
+    else if (res && res.status === 'error') note(`(cleanup: could not release fresh wallet payment name: ${res.error || 'unknown error'})`)
+    return res || { status: 'error', error: 'empty cleanup result' }
+  } catch (e) {
+    const err = String(e && e.message || e)
+    note(`(cleanup: could not release fresh wallet payment name: ${err})`)
+    return { status: 'error', error: err }
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
 export async function run ({ b, report, widths, funded, problems }) {
   const R = (id, w, line, h, fn) => report.line('WW-' + id, w, line, h && h.page, fn)
   const page = await b.page('about:blank')
   const h = helpers(page)
   await page.b.send('Network.enable', {}, page.sessionId).catch(() => {})
+  const lnaddrNet = createLnaddrTracker()
+  b.on((m) => lnaddrNet.onEvent(m, page.sessionId))
   // Our own tooling: the faucet neither refuses nor records this page's requests (README).
   const faucetExempt = await faucetPass(b, page, ORIGIN).catch(() => false)
   const words = await forbiddenWords(h).catch(() => null)
 
   // ---------- a fresh wallet, default mode ----------
+  let observedFreshName = null
+  let lastRateLimitSkip = null
+  try {
   await setWidth(b, page, widths[0])
   await openWallet(b, h)
   await R('PHRASE-GONE', null, 'Once the backup is confirmed, the recovery phrase is no longer in the page', h, async () => {
@@ -94,23 +321,27 @@ export async function run ({ b, report, widths, funded, problems }) {
         !r.codeText && !r.label && !r.newCode && !r.newAddr && !r.conf && !r.amount && !r.name && !r.blinded && !r.xpub
       return { ok, detail: r }
     })
+    let nameRateLimited = null
     await R('RCV-NAME', w, 'A fresh wallet gets a payment name with nothing asked: the QR code holds name@sequentiatestnet.com alone, under 100 characters', h, async () => {
-      const got = await h.waitFor("/^[a-z0-9_-]{3,32}@sequentiatestnet\\.com$/.test((document.querySelector('#qr')||{dataset:{}}).dataset.text||'')", 90000).then(() => true, () => false)
+      // Wait for either the payment name in the QR code or the page reporting the network's
+      // new-name limit (`#nameBox[data-refused=busy]`), so a rate-limited /24 does not sit idle
+      // for the full timeout on every width.
+      await h.waitFor("(()=>{const t=(document.querySelector('#qr')||{dataset:{}}).dataset.text||''; const ref=(document.querySelector('#nameBox')||{dataset:{}}).dataset.refused||''; return /^[a-z0-9_-]{3,32}@sequentiatestnet\\.com$/.test(t) || ref==='busy'})()", 90000).catch(() => {})
       const t = await qrText()
-      // The service makes ten names at once per network, then one every ten minutes: a runner
-      // whose network made its ten just now is told so by the page (#nameBox data-refused), which
-      // is the limit at work and not a failure of the line.
-      if (!got) {
-        const refused = await h.eval("(document.querySelector('#nameBox')||{dataset:{}}).dataset.refused||''")
-        if (refused === 'busy') return { skip: 'the name service is limiting new names from this network: ' + await h.text('#nameTip') }
-      }
-      return { ok: got && t.length < 100, detail: { qr: t, chars: t.length } }
+      const dom = await h.eval("({refused:(document.querySelector('#nameBox')||{dataset:{}}).dataset.refused||'', tip:((document.querySelector('#nameTip')||{}).textContent||'').trim()})")
+      const net = lnaddrNet.snapshot()
+      const res = classifyNameCheck({ qr: t, refused: dom.refused, tip: dom.tip, registerStatus: net.registerStatus, mineStatus: net.mineStatus })
+      if (res.ok) { observedFreshName = extractBareName(t); nameRateLimited = null; lastRateLimitSkip = null }
+      else if (res.skip) { nameRateLimited = res.skip; lastRateLimitSkip = res.skip }
+      else { nameRateLimited = null; lastRateLimitSkip = null }
+      return res
     })
     await R('RCV-ARRIVE-QUIET', w, 'Nothing is said about a payment before one comes in', h, async () => {
       const v = await h.visible('#recvArrive'); return { ok: !v, detail: { arrivalLine: v } }
     })
     await h.click('#btnRecvMore'); await sleep(800)
     await R('RCV-MORE', w, 'More options: the payment name and where to change it, "Request a specific amount", New code, Show full code, Confidential', h, async () => {
+      if (nameRateLimited) return { skip: nameRateLimited }
       const r = { name: await h.text('#recvMoreName'), amountLabel: await h.text('#recvAmtLbl'), amountHint: await h.eval("(document.querySelector('#recvAmt')||{}).placeholder||''"),
         amount: await h.visible('#recvAmt'), newCode: await h.text('#btnRecvNew'), full: await h.text('#btnRecvFull'), conf: await h.visible('#recvConfChk') || await h.visible('#recvConfRow'),
         confLabel: await h.text('#recvConfLbl'), less: await h.text('#btnRecvMore') }
@@ -118,8 +349,9 @@ export async function run ({ b, report, widths, funded, problems }) {
         /Amount in BTC/i.test(r.amountHint) && r.amount && r.newCode === 'New code' && r.full === 'Show full code' && r.conf && r.confLabel === 'Confidential' && r.less === 'Fewer options'
       return { ok, detail: r }
     })
-    await h.click('#btnRecvFull'); await sleep(1000)
+    if (!nameRateLimited) { await h.click('#btnRecvFull'); await sleep(1000) }
     await R('RCV-CODE', w, 'Show full code: one receive code, bitcoin:<address>?ark=…&sequentia=…, shown and in the QR code; Show name goes back', h, async () => {
+      if (nameRateLimited) return { skip: nameRateLimited }
       const code = await h.text('#addr'), shown = await h.visible('#addr'), qr = await qrText(), back = await h.text('#btnRecvFull')
       return { ok: joined && shown && /^bitcoin:tb1[a-z0-9]+\?.*ark=.*sequentia=/i.test(code) && qr === code && back === 'Show name', detail: { shown, code: code.slice(0, 60) + '…', back } }
     })
@@ -129,17 +361,18 @@ export async function run ({ b, report, widths, funded, problems }) {
       const ok = /^BITCOIN:TB1[0-9A-Z]+\?/.test(code) && !!req && req.length < 300 && code.length < 600
       return { ok, detail: { chars: code.length, request: req.length, code: code.slice(0, 60) + '…' } }
     })
-    await h.click('#btnRecvFull'); await sleep(800)
+    if (!nameRateLimited) { await h.click('#btnRecvFull'); await sleep(800) }
     await R('RCV-AMOUNT', w, 'An amount requested: the QR code is the code naming it and carrying an invoice', h, async () => {
       await h.type('#recvAmt', '0.0001')
       const ok = await h.waitFor("/amount=0\\.0001/.test((document.querySelector('#qr')||{dataset:{}}).dataset.text||'') && /lightning=/.test(document.querySelector('#qr').dataset.text)", 60000).then(() => true, () => false)
       const code = await qrText(); await h.type('#recvAmt', '')
       // The QR code is drawn again without the amount a moment after the field empties: the next
       // line reads Receive as a person leaves it, not mid-redraw.
-      await h.waitFor("/@/.test((document.querySelector('#qr')||{dataset:{}}).dataset.text||'')", 15000).catch(() => {})
+      await h.waitFor("(()=>{const t=(document.querySelector('#qr')||{dataset:{}}).dataset.text||''; return !/amount=/.test(t) && (/@/.test(t) || /^bitcoin:/i.test(t))})()", 15000).catch(() => {})
       return { ok, detail: code.replace(/(lightning=)\w{12}\w*/i, '$1…').slice(0, 140) }
     })
     await R('RCV-CONF', w, 'Confidential on: the QR code is the confidential address (tsqb1…) and the line says so; off again, the name', h, async () => {
+      if (nameRateLimited) return { skip: nameRateLimited }
       await h.click('#recvConfChk'); await sleep(1000)
       const qr = await qrText(), line = await h.text('#recvLine')
       await h.click('#recvConfChk'); await sleep(1000)
@@ -160,6 +393,7 @@ export async function run ({ b, report, widths, funded, problems }) {
     await h.click('#btnRecvMore'); await sleep(500)
     await tab(h, 'settings')
     await R('SET-NAME', w, 'Settings holds the payment name, with Copy, Change name and Remove name', h, async () => {
+      if (nameRateLimited) return { skip: nameRateLimited }
       const r = { shown: await h.visible('#setNameCard #nameBox'), name: await h.text('#nameAddr'), copy: await h.visible('#btnNameCopy'),
         change: await h.text('#btnNameChoose'), remove: await h.text('#btnNameRemove') }
       return { ok: r.shown && /@sequentiatestnet\.com$/.test(r.name) && r.copy && r.change === 'Change name' && r.remove === 'Remove name', detail: r, at: '#setNameCard' }
@@ -370,9 +604,16 @@ export async function run ({ b, report, widths, funded, problems }) {
   await R('NAME-ELSEWHERE', null, 'A name released on another device while Receive shows it: gone from Receive within seconds, never another wallet\'s, unknown to payers, not shown after a reload; Get a name brings one back', h, async () => {
     await setWidth(b, page, widths[0]); await tab(h, 'receive')
     const QR = "(document.querySelector('#qr')||{dataset:{}}).dataset.text||''"
-    const named = await h.waitFor(`/^[a-z0-9_-]{3,32}@sequentiatestnet\\.com$/.test(${QR}) ? ${QR} : false`, 90000).catch(() => null)
-    if (!named) return { skip: 'the fresh wallet shows no name on Receive' }
+    await h.waitFor(`(()=>{const t=${QR}; const ref=(document.querySelector('#nameBox')||{dataset:{}}).dataset.refused||''; return /^[a-z0-9_-]{3,32}@sequentiatestnet\\.com$/.test(t) || ref==='busy'})()`, 90000).catch(() => {})
+    const named = await h.eval(`/^[a-z0-9_-]{3,32}@sequentiatestnet\\.com$/.test(${QR}) ? ${QR} : null`)
+    if (!named) {
+      const dom = await h.eval("({refused:(document.querySelector('#nameBox')||{dataset:{}}).dataset.refused||'', tip:((document.querySelector('#nameTip')||{}).textContent||'').trim()})")
+      const net = lnaddrNet.snapshot()
+      const cls = classifyNameCheck({ qr: '', refused: dom.refused, tip: dom.tip, registerStatus: net.registerStatus, mineStatus: net.mineStatus })
+      return { skip: cls.skip || lastRateLimitSkip || 'the fresh wallet shows no name on Receive' }
+    }
     const name = named.split('@')[0]
+    observedFreshName = name
     const svc = (body) => `(async()=>{const L=await import(new URL('lnaddr.js', location.href).href);
       const lsp=(window.SEQ_LSP_URL||new URL('/lsp', location.href).href).replace(/\\/$/,''); const ts=Math.floor(Date.now()/1000);
       const k=L.nameKey(localStorage.getItem('swk.sequentia.mnemonic')); const other=L.nameKey('zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong');
@@ -396,6 +637,7 @@ export async function run ({ b, report, widths, funded, problems }) {
     await tab(h, 'settings')
     await h.eval("(document.querySelector('#btnNameGet')||{click(){}}).click(), true")
     const back = await h.waitFor("(document.querySelector('#nameAddr')||{}).textContent || false", 60000).catch(() => '')
+    if (back) observedFreshName = extractBareName(back) || observedFreshName
     await tab(h, 'receive')
     const ok = released === 200 && gone && goneMs < 15000 && taken === 409 && lookup === 404 && !shownAfterReload && !!back
     return { ok, detail: { name, released, goneMs, taken, lookup, shownAfterReload, back } }
@@ -403,20 +645,30 @@ export async function run ({ b, report, widths, funded, problems }) {
   // The fresh wallet's name is removed, so a run leaves no name behind at the service, and the
   // removal is the service's to keep: it then holds no name for the key and marks it as removed.
   await R('NAME-REMOVE', null, 'Remove name in Settings: the service holds no name for the wallet afterwards, and marks it as removed so no device makes one again by itself', h, async () => {
+    await tab(h, 'settings')
     const r = await h.eval(`(async()=>{
       const name=(document.querySelector('#nameAddr')||{}).textContent||'';
       const btn=document.querySelector('#btnNameRemove'); if(!name || !btn) return {name, skipped:true};
       btn.click();
       for(let i=0;i<60 && (document.querySelector('#nameAddr')||{}).textContent;i++) await new Promise(r=>setTimeout(r,500));
-      const { nameKey } = await import(new URL('lnaddr.js', location.href).href);
-      const pub = nameKey(localStorage.getItem('swk.sequentia.mnemonic')).pub;
+      const L = await import(new URL('lnaddr.js', location.href).href);
+      const k = L.nameKey(localStorage.getItem('swk.sequentia.mnemonic'));
+      const domain = String(window.SEQ_LNADDR_DOMAIN || 'sequentiatestnet.com').toLowerCase();
       const lsp = (window.SEQ_LSP_URL || new URL('/lsp', location.href).href).replace(/\\/$/, '');
-      const mine = await fetch(lsp + '/lnaddr/-/mine?pubkey=' + pub).then(r=>r.json()).catch((e)=>({error:String(e)}));
+      const ts = Math.floor(Date.now() / 1000);
+      const sig = L.signWith(k.priv, L.signedDigest('mine', domain, '-', k.pub, ts));
+      const mine = await fetch(lsp + '/lnaddr/-/mine?pubkey=' + encodeURIComponent(k.pub) + '&ts=' + ts + '&sig=' + encodeURIComponent(sig)).then(r=>r.json()).catch((e)=>({error:String(e)}));
       return {name, left:(document.querySelector('#nameAddr')||{}).textContent||'', mine}})()`)
-    if (r.skipped) return { skip: 'the fresh wallet holds no name to remove' }
+    if (r.skipped) return { skip: lastRateLimitSkip || 'the fresh wallet holds no name to remove' }
     return { ok: !r.left && r.mine && r.mine.ok && r.mine.name === null && r.mine.declined === true, detail: r }
   })
   await R('NO-ERRORS', null, 'No uncaught error on the page (fresh wallet)', null, async () => ({ ok: problems(page).length === 0, detail: problems(page).slice(0, 4) }))
+  } finally {
+    // Always release any payment name the fresh wallet registered, even if an earlier check threw
+    // or WW-NAME-REMOVE failed, before storage is cleared or the browser closes.
+    await cleanupFreshName({ h, tracker: lnaddrNet, fallbackName: observedFreshName, note: (s) => report.note(s) })
+    lnaddrNet.stop()
+  }
 
   // ---------- the funded test wallet ----------
   if (!funded) {
