@@ -304,10 +304,12 @@ def read_conf_credentials(
     user = ""
     password = ""
     port = default_port
-    if not conf_path.is_file():
+    try:
+        if not conf_path.is_file():
+            return user, password, port
+        lines = conf_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
         return user, password, port
-
-    lines = conf_path.read_text(encoding="utf-8", errors="ignore").splitlines()
     target_section = active_section
     if target_section is None:
         sec = ""

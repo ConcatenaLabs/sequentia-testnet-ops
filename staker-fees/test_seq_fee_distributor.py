@@ -286,6 +286,7 @@ class FeeDistributorTests(unittest.TestCase):
     def _base_cfg(self, root: Path, extra: dict | None = None) -> D.Config:
         env = {
             "SEQ_FEE_NODE_CONF": str(root / "none.conf"),
+            "BTC_RPC_CONF": str(root / "btc-none.conf"),
             "SEQ_FEE_WALLET": "staker-fee-drip",
             "SEQ_FEE_TRADES_PATH": str(root / "trades.jsonl"),
             "SEQ_FEE_LEVO_STATE": str(root / "levo.json"),
