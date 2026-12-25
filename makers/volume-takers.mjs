@@ -150,7 +150,7 @@ async function trade (pair, rail, side, usd) {
     } finally { pick.w.busy = false }
   }
   const atoms = Math.max(1, Math.round(usd / pb * 10 ** b.precision))
-  return crosserTake(pair, side, atoms, rail === 'pln' ? 'pureln' : (pair.onchain_families || 'covenant,samechain'))
+  return crosserTake(pair, side, atoms, rail === 'pln' ? 'pureln' : ((pair.onchain_families && typeof pair.onchain_families === 'object' ? pair.onchain_families[side] : pair.onchain_families) || 'covenant,samechain'))
 }
 
 // ---- the schedule
