@@ -78,24 +78,36 @@ async function walletTrade (url, pay, receive, amount) {
   if (!j.ok) throw new Error(j.why ? `${j.why}${j.error ? ': ' + j.error : ''}` : (j.error || 'HTTP ' + r.status))
   return j
 }
+let takeSeq = 0
 function crosserTake (pair, side, baseAtoms, families) {
   return new Promise((resolve, reject) => {
     const c = cfg.crosser
     const base = ASSETS[pair.base].id, quote = ASSETS[pair.quote].id
+    // Each concurrent -take gets its own state subdir so parallel runs never race on journal.json.tmp;
+    // the subdir is removed on exit unless a leg left a recovery state file inside it.
+    const takeDir = path.join(c.state_dir, `take-${process.pid}-${++takeSeq}`)
+    fs.mkdirSync(takeDir, { recursive: true })
     const args = ['-take', `${base}/${quote}`, '-take-side', side, '-take-amount', String(baseAtoms), '-take-families', families,
-      '-relays', c.relays.join(','), '-state-dir', c.state_dir, ...(c.args || [])]
+      '-relays', c.relays.join(','), '-state-dir', takeDir, ...(c.args || [])]
     if (c.avoid?.length) args.push('-take-avoid', c.avoid.join(','))
     const sf = pair.spend_fee && typeof pair.spend_fee === 'object' ? pair.spend_fee[side] : pair.spend_fee
     if (sf != null) { const i = args.indexOf('-spend-fee'); if (i >= 0 && i + 1 < args.length) args[i + 1] = String(sf); else args.push('-spend-fee', String(sf)) }
-    let out = ''
+    let out = '', errOut = ''
     const p = spawn(c.bin, args, { stdio: ['ignore', 'pipe', 'pipe'] })
-    p.stdout.on('data', (d) => { out += d }); p.stderr.on('data', () => {})
+    p.stdout.on('data', (d) => { out += d })
+    p.stderr.on('data', (d) => { if (errOut.length < 4096) errOut += d })
     const kill = setTimeout(() => p.kill('SIGTERM'), (c.timeout_seconds || 600) * 1000)
-    p.on('exit', () => {
+    p.on('exit', (code, sig) => {
       clearTimeout(kill)
+      try {
+        const files = fs.readdirSync(takeDir).filter((f) => f !== 'journal.json' && f !== 'journal.json.tmp')
+        if (!files.length) fs.rmSync(takeDir, { recursive: true, force: true })
+      } catch {}
       const line = out.trim().split('\n').filter((l) => l.startsWith('{')).pop()
       let j = {}; try { j = JSON.parse(line) } catch {}
-      j.settled ? resolve(j) : reject(new Error(j.error || 'no result'))
+      if (j.settled) return resolve(j)
+      const tail = errOut.trim().split('\n').slice(-2).join(' | ')
+      reject(new Error(j.error || (tail ? `no result (exit ${code ?? sig}): ${tail}` : 'no result')))
     })
   })
 }
