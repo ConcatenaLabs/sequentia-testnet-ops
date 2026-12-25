@@ -1,0 +1,564 @@
+{
+  "state_dir": "/var/lib/volume-takers/state",
+  "feed": "http://127.0.0.1:8088/prices",
+  "chain": "https://sequentiatestnet.com/arca/v1/chain",
+  "assets": [
+    {
+      "ticker": "tSEQ",
+      "id": "c8eccacf0953e1931cd31e434d8319101cc36e6c38b0e2104d8687552fae3e40",
+      "precision": 8,
+      "feed": "SEQ"
+    },
+    {
+      "ticker": "USDX",
+      "id": "2a515539da5e6a60caa7766ecd65bac0c10d15717ddd2088844ba58f4d04b9de",
+      "precision": 8,
+      "feed": "USDX"
+    },
+    {
+      "ticker": "EURX",
+      "id": "e39685e718516156679088d9400d11a1eb82bf7cc27c5b9f5a614b8c91246d13",
+      "precision": 8,
+      "feed": "EURX"
+    },
+    {
+      "ticker": "GOLD",
+      "id": "3a0f9192219db59f8d7f87d93ac6311095dfe1255d149727b87baaa7d2cc71a1",
+      "precision": 8,
+      "feed": "GOLD"
+    },
+    {
+      "ticker": "SILVR",
+      "id": "57dfa6b0eff594cc3ef1de5555e0526d1eb5590289e014e7663b292edcd63f48",
+      "precision": 8,
+      "feed": "SILVR"
+    },
+    {
+      "ticker": "OILX",
+      "id": "4dfe69c334a9cdf4005ddf3889bba1bc397703fa8da669254877f3209caf7c8f",
+      "precision": 8,
+      "feed": "OILX"
+    },
+    {
+      "ticker": "BTC",
+      "id": "BTC",
+      "precision": 8,
+      "feed": "tBTC"
+    },
+    {
+      "ticker": "USDC.e",
+      "id": "9121a8204fda7aab6108b8e09b3a07aa5b7858df7b536393a5a8d636801aebfa",
+      "precision": 6,
+      "feed": "USDC"
+    },
+    {
+      "ticker": "EURC.e",
+      "id": "d1bb6f4d0d12dde93405c23da8da38c6d00270930d75b7cdcb91ad8f0646efef",
+      "precision": 6,
+      "feed": "EURC"
+    }
+  ],
+  "pairs": [
+    {
+      "base": "tSEQ",
+      "quote": "USDX",
+      "rails": [
+        "tree",
+        "pln",
+        "onchain"
+      ]
+    },
+    {
+      "base": "tSEQ",
+      "quote": "EURX",
+      "rails": [
+        "tree",
+        "pln",
+        "onchain"
+      ]
+    },
+    {
+      "base": "tSEQ",
+      "quote": "GOLD",
+      "rails": [
+        "tree",
+        "pln",
+        "onchain"
+      ],
+      "spend_fee": {
+        "buy": 300
+      }
+    },
+    {
+      "base": "tSEQ",
+      "quote": "SILVR",
+      "rails": [
+        "tree",
+        "pln",
+        "onchain"
+      ]
+    },
+    {
+      "base": "tSEQ",
+      "quote": "OILX",
+      "rails": [
+        "tree",
+        "pln",
+        "onchain"
+      ]
+    },
+    {
+      "base": "USDX",
+      "quote": "EURX",
+      "rails": [
+        "tree",
+        "pln",
+        "onchain"
+      ]
+    },
+    {
+      "base": "USDX",
+      "quote": "GOLD",
+      "rails": [
+        "tree",
+        "pln",
+        "onchain"
+      ],
+      "spend_fee": {
+        "buy": 300
+      }
+    },
+    {
+      "base": "USDX",
+      "quote": "SILVR",
+      "rails": [
+        "tree",
+        "pln",
+        "onchain"
+      ]
+    },
+    {
+      "base": "USDX",
+      "quote": "OILX",
+      "rails": [
+        "tree",
+        "pln",
+        "onchain"
+      ]
+    },
+    {
+      "base": "EURX",
+      "quote": "GOLD",
+      "rails": [
+        "tree",
+        "pln",
+        "onchain"
+      ],
+      "spend_fee": {
+        "buy": 300
+      }
+    },
+    {
+      "base": "EURX",
+      "quote": "SILVR",
+      "rails": [
+        "tree",
+        "pln",
+        "onchain"
+      ]
+    },
+    {
+      "base": "EURX",
+      "quote": "OILX",
+      "rails": [
+        "tree",
+        "pln",
+        "onchain"
+      ]
+    },
+    {
+      "base": "GOLD",
+      "quote": "SILVR",
+      "rails": [
+        "tree",
+        "pln",
+        "onchain"
+      ],
+      "spend_fee": {
+        "sell": 300
+      }
+    },
+    {
+      "base": "GOLD",
+      "quote": "OILX",
+      "rails": [
+        "tree",
+        "pln",
+        "onchain"
+      ],
+      "spend_fee": {
+        "sell": 300
+      }
+    },
+    {
+      "base": "SILVR",
+      "quote": "OILX",
+      "rails": [
+        "tree",
+        "pln",
+        "onchain"
+      ]
+    },
+    {
+      "base": "tSEQ",
+      "quote": "BTC",
+      "rails": [
+        "pln"
+      ]
+    },
+    {
+      "base": "USDX",
+      "quote": "BTC",
+      "rails": [
+        "pln"
+      ]
+    },
+    {
+      "base": "EURX",
+      "quote": "BTC",
+      "rails": [
+        "pln"
+      ]
+    },
+    {
+      "base": "GOLD",
+      "quote": "BTC",
+      "rails": [
+        "pln"
+      ],
+      "spend_fee": {
+        "sell": 300
+      }
+    },
+    {
+      "base": "SILVR",
+      "quote": "BTC",
+      "rails": [
+        "pln"
+      ]
+    },
+    {
+      "base": "OILX",
+      "quote": "BTC",
+      "rails": [
+        "pln"
+      ]
+    },
+    {
+      "base": "tSEQ",
+      "quote": "USDC.e",
+      "rails": [
+        "onchain"
+      ],
+      "size_usd": {
+        "min": 0.08,
+        "max": 0.18
+      },
+      "usd_per_day": 25,
+      "onchain_families": {
+        "buy": "samechain",
+        "sell": "covenant"
+      }
+    },
+    {
+      "base": "tSEQ",
+      "quote": "EURC.e",
+      "rails": [
+        "onchain"
+      ],
+      "size_usd": {
+        "min": 0.08,
+        "max": 0.18
+      },
+      "usd_per_day": 25,
+      "onchain_families": {
+        "buy": "samechain",
+        "sell": "covenant"
+      }
+    },
+    {
+      "base": "USDX",
+      "quote": "USDC.e",
+      "rails": [
+        "onchain"
+      ],
+      "size_usd": {
+        "min": 0.08,
+        "max": 0.18
+      },
+      "usd_per_day": 25,
+      "onchain_families": {
+        "buy": "samechain",
+        "sell": "covenant"
+      }
+    },
+    {
+      "base": "USDX",
+      "quote": "EURC.e",
+      "rails": [
+        "onchain"
+      ],
+      "size_usd": {
+        "min": 0.08,
+        "max": 0.18
+      },
+      "usd_per_day": 25,
+      "onchain_families": {
+        "buy": "samechain",
+        "sell": "covenant"
+      }
+    },
+    {
+      "base": "EURX",
+      "quote": "USDC.e",
+      "rails": [
+        "onchain"
+      ],
+      "size_usd": {
+        "min": 0.08,
+        "max": 0.18
+      },
+      "usd_per_day": 25,
+      "onchain_families": {
+        "buy": "samechain",
+        "sell": "covenant"
+      }
+    },
+    {
+      "base": "EURX",
+      "quote": "EURC.e",
+      "rails": [
+        "onchain"
+      ],
+      "size_usd": {
+        "min": 0.08,
+        "max": 0.18
+      },
+      "usd_per_day": 25,
+      "onchain_families": {
+        "buy": "samechain",
+        "sell": "covenant"
+      }
+    },
+    {
+      "base": "GOLD",
+      "quote": "USDC.e",
+      "rails": [
+        "onchain"
+      ],
+      "size_usd": {
+        "min": 0.08,
+        "max": 0.18
+      },
+      "usd_per_day": 25,
+      "onchain_families": {
+        "buy": "samechain",
+        "sell": "covenant"
+      },
+      "spend_fee": {
+        "sell": 300
+      }
+    },
+    {
+      "base": "GOLD",
+      "quote": "EURC.e",
+      "rails": [
+        "onchain"
+      ],
+      "size_usd": {
+        "min": 0.08,
+        "max": 0.18
+      },
+      "usd_per_day": 25,
+      "onchain_families": {
+        "buy": "samechain",
+        "sell": "covenant"
+      },
+      "spend_fee": {
+        "sell": 300
+      }
+    },
+    {
+      "base": "SILVR",
+      "quote": "USDC.e",
+      "rails": [
+        "onchain"
+      ],
+      "size_usd": {
+        "min": 0.08,
+        "max": 0.18
+      },
+      "usd_per_day": 25,
+      "onchain_families": {
+        "buy": "samechain",
+        "sell": "covenant"
+      }
+    },
+    {
+      "base": "SILVR",
+      "quote": "EURC.e",
+      "rails": [
+        "onchain"
+      ],
+      "size_usd": {
+        "min": 0.08,
+        "max": 0.18
+      },
+      "usd_per_day": 25,
+      "onchain_families": {
+        "buy": "samechain",
+        "sell": "covenant"
+      }
+    },
+    {
+      "base": "OILX",
+      "quote": "USDC.e",
+      "rails": [
+        "onchain"
+      ],
+      "size_usd": {
+        "min": 0.08,
+        "max": 0.18
+      },
+      "usd_per_day": 25,
+      "onchain_families": {
+        "buy": "samechain",
+        "sell": "covenant"
+      }
+    },
+    {
+      "base": "OILX",
+      "quote": "EURC.e",
+      "rails": [
+        "onchain"
+      ],
+      "size_usd": {
+        "min": 0.08,
+        "max": 0.18
+      },
+      "usd_per_day": 25,
+      "onchain_families": {
+        "buy": "samechain",
+        "sell": "covenant"
+      }
+    },
+    {
+      "base": "USDC.e",
+      "quote": "EURC.e",
+      "rails": [
+        "onchain"
+      ],
+      "size_usd": {
+        "min": 0.08,
+        "max": 0.18
+      },
+      "usd_per_day": 25,
+      "onchain_families": "covenant"
+    }
+  ],
+  "usd_per_day_per_pair": 3000000.0,
+  "rail_mix": {
+    "tree": 0.5,
+    "pln": 0.35,
+    "onchain": 0.15
+  },
+  "rail_rate_mult": {
+    "tree": 1,
+    "pln": 3.5,
+    "onchain": 3.0
+  },
+  "rail_concurrency": {
+    "tree": 4,
+    "pln": 16,
+    "onchain": 6
+  },
+  "size_usd": {
+    "min": 50,
+    "max": 25000
+  },
+  "rail_size_usd": {
+    "pln": {
+      "min": 25,
+      "max": 3500
+    },
+    "onchain": {
+      "min": 40,
+      "max": 4000
+    }
+  },
+  "ramp": {
+    "steps": [
+      0.1,
+      0.3,
+      0.6,
+      1
+    ],
+    "step_minutes": 4,
+    "clean_minutes": 3,
+    "max_cpu_pressure": 35,
+    "min_success": 0.92,
+    "max_tree_p95_ms": 180000,
+    "max_probe_worse_ms": 60000
+  },
+  "crosser": {
+    "bin": "/opt/lq1-seqdex/bin/seqob-crosser",
+    "relays": [
+      "http://127.0.0.1:9955",
+      "http://127.0.0.1:9965"
+    ],
+    "state_dir": "/var/lib/volume-takers/state/crosser",
+    "wallet_lock": "/var/lib/volume-takers/state/wallet.lock",
+    "timeout_seconds": 600,
+    "pln_settle_cooldown_ms": 20000,
+    "pln_busy_cooldown_ms": 90000,
+    "pln_busy_retries": 1,
+    "pln_max_avoid": 7,
+    "onchain_settle_cooldown_ms": 3000,
+    "onchain_busy_cooldown_ms": 18000,
+    "args": [
+      "-seq-wallet",
+      "volume-taker",
+      "-seqob-cli",
+      "/opt/lq1-seqdex/bin/seqob-cli",
+      "-asset-ln-socket",
+      "/var/lib/volume-takers/ln/ln-asset-b/sequentia-testnet/lightning-rpc",
+      "-btc-ln-socket",
+      "/var/lib/volume-takers/ln/btc-taker/testnet4/lightning-rpc",
+      "-lightning-cli",
+      "/opt/volume-takers/seqln/cli/lightning-cli",
+      "-spend-fee",
+      "1000",
+      "-min-ttl",
+      "2m",
+      "-esplora",
+      "http://127.0.0.1:3003",
+      "-taker-key-file",
+      "/etc/volume-takers/volume-taker.key"
+    ]
+  },
+  "tree": {
+    "wallets": [
+      "http://127.0.0.1:9601",
+      "http://127.0.0.1:9602",
+      "http://127.0.0.1:9603",
+      "http://127.0.0.1:9604"
+    ],
+    "timeout_seconds": 300
+  },
+  "probe": {
+    "wallet": "http://127.0.0.1:9609",
+    "base": "tSEQ",
+    "quote": "USDX",
+    "usd": 20
+  }
+}
