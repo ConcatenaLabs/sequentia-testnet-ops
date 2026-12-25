@@ -477,8 +477,12 @@ saveState(state);
 saveParked(parked);
 
 // 2) top up missing levels
+const nodeLabels = await rpc("dumpassetlabels",[]).catch(()=>({}));
+const idToNodeLabel = Object.fromEntries(Object.entries(nodeLabels).map(([k,v])=>[v,k]));
+for (const s of ORDER) if (idToNodeLabel[IDS[s]]) LABEL[s] = idToNodeLabel[IDS[s]];
+const FEE_LBL = idToNodeLabel[IDS.SEQ] || FEE_LABEL;
 const bal = await rpc("getbalances",[],WALLET).then(b=>b.mine.trusted);
-const balOf = s => Number(bal[LABEL[s]] ?? bal[IDS[s]] ?? 0);
+const balOf = s => Number(bal[LABEL[s]] ?? bal[IDS[s]] ?? (s === "SEQ" ? (bal.tSEQ ?? bal.bitcoin) : undefined) ?? 0);
 const spent = Object.fromEntries(ORDER.map(s=>[s,0]));
 // An asset the wallet turned out not to hold enough of: its other levels wait for the next pass.
 const short = new Set();
@@ -559,7 +563,7 @@ for (let i=0;i<ORDER.length;i++) for (let j=i+1;j<ORDER.length;j++){
         if (!va.isvalid || va.witness_version!==1 || va.witness_program!==p.spkHex.slice(4))
           throw new Error("bech32m self-check failed");
         const amount = (sellAtoms/1e8).toFixed(8);
-        const txid = await sendRetry({address:covAddr, amount:Number(amount), assetlabel:LABEL[sellSym], fee_asset_label:FEE_LABEL, fee_rate:2},WALLET);
+        const txid = await sendRetry({address:covAddr, amount:Number(amount), assetlabel:LABEL[sellSym], fee_asset_label:FEE_LBL, fee_rate:2},WALLET);
         // resolve vout by spk
         const gt = await rpc("gettransaction",[txid],WALLET);
         const dec = await rpc("decoderawtransaction",[gt.hex]);
