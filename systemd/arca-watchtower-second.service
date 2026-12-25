@@ -9,7 +9,9 @@ User=arca
 Group=arca
 # Its wallet, its deposits and the node's login (node_password, mode 600) are
 # in /var/lib/arca-watchtower-second; it reads the chain from the dexnode.
-ExecStart=/opt/arca/target/release/arca --datadir /var/lib/arca-watchtower-second watchtower serve --listen 127.0.0.1:3540 --interval 10
+# Pass interval 300s (well inside the 4h+ exit delay) so single-threaded
+# tower_pass scantxoutset scans do not block HTTP deposits/withdrawals.
+ExecStart=/opt/arca/target/release/arca --datadir /var/lib/arca-watchtower-second watchtower serve --listen 127.0.0.1:3540 --interval 300
 UMask=0077
 Restart=always
 RestartSec=10

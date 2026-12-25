@@ -45,6 +45,7 @@ const log = (...a) => console.log(new Date().toISOString(), ...a)
 const now = () => Date.now()
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
+const RAILS = ['tree', 'pln', 'onchain']
 const ASSETS = Object.fromEntries(cfg.assets.map((a) => [a.ticker, a]))   // {ticker, id, precision, feed}
 const PAIRS = cfg.pairs.map((p) => ({ ...p, key: `${p.base}/${p.quote}`, rails: p.rails || (p.base === 'BTC' || p.quote === 'BTC' ? ['tree', 'pln'] : ['tree', 'pln', 'onchain']) }))
 const MIX = cfg.rail_mix || { tree: 0.5, pln: 0.4, onchain: 0.1 }
@@ -52,8 +53,29 @@ const LIMIT = cfg.rail_concurrency || { tree: 4, pln: 8, onchain: 2 }
 const SIZE = cfg.size_usd || { min: 50, max: 25000 }
 const RAMP = { steps: [0.1, 0.5, 1], step_minutes: 120, clean_minutes: 30, max_cpu_pressure: 25, max_load_share: 0.75, min_success: 0.98, max_tree_p95_ms: 30000,
   max_probe_worse_ms: 1000, probe_seconds: 300, ...(cfg.ramp || {}) }
-const meanSizeOf = (s) => (s.max - s.min) / Math.log(s.max / s.min)   // log-uniform mean
+const normBounds = (s) => {
+  const min = Number(s?.min), max = Number(s?.max)
+  return Number.isFinite(min) && Number.isFinite(max) && min > 0 && max >= min ? { min, max } : null
+}
+const meanSizeOf = (s) => { const b = normBounds(s); return !b ? NaN : b.max === b.min ? b.min : (b.max - b.min) / Math.log(b.max / b.min) }   // log-uniform mean
 const meanSize = meanSizeOf(SIZE)
+const railSizeOf = (pair, rail) => pair.size_usd || cfg.rail_size_usd?.[rail] || SIZE
+const railMultOf = (rail) => {
+  const raw = cfg.rail_rate_mult?.[rail]
+  if (raw == null) return 1
+  const m = Number(raw)
+  if (!Number.isFinite(m) || m < 0) throw new Error(`invalid rail_rate_mult.${rail}: ${JSON.stringify(raw)}`)
+  return m
+}
+for (const [r, v] of Object.entries(cfg.rail_rate_mult || {})) {
+  if (v == null) continue
+  const m = Number(v)
+  if (!Number.isFinite(m) || m < 0) throw new Error(`invalid rail_rate_mult.${r}: ${JSON.stringify(v)}`)
+}
+for (const [label, b] of [['size_usd', SIZE], ...Object.entries(cfg.rail_size_usd || {}).map(([r, v]) => [`rail_size_usd.${r}`, v]), ...PAIRS.filter((p) => p.size_usd).map((p) => [`pair ${p.key} size_usd`, p.size_usd])]) {
+  if (!normBounds(b)) throw new Error(`invalid ${label}: ${JSON.stringify(b)}`)
+}
+const activeRails = () => RAILS.filter((r) => (MIX[r] || 0) > 0 && railMultOf(r) > 0 && (r !== 'tree' || wallets.length || DRY) && PAIRS.some((p) => p.rails.includes(r)))
 
 // ---- the price feed
 let feed = {}, lastMid = {}
@@ -67,6 +89,7 @@ const record = (r) => { trades.push(r); fs.appendFileSync(tradesFile, JSON.strin
 let busySkipped = { tree: 0, pln: 0, onchain: 0 }
 let pausedSkipped = 0   // in-tree trades not made while the operator's finality waited on the anchor
 const inFlight = { tree: 0, pln: 0, onchain: 0 }
+const inFlightPair = new Set()   // `${rail}:${pair.key}` — avoids self-collision on the same top-of-book offer
 const pct = (xs, p) => { if (!xs.length) return null; const s = [...xs].sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.floor(p * s.length))] }
 
 // ---- executors
@@ -168,36 +191,35 @@ async function trade (pair, rail, side, usd) {
 }
 
 // ---- the schedule
-function pickRail (pair) {
-  const rails = pair.rails.filter((r) => (MIX[r] || 0) > 0 && (r !== 'tree' || wallets.length || DRY))
-  let x = Math.random() * rails.reduce((s, r) => s + MIX[r], 0)
-  for (const r of rails) { x -= MIX[r]; if (x <= 0) return r }
-  return rails[rails.length - 1]
-}
 function pickSide (pair) {
   // lean with the feed: after a move up, more buyers (0.65), after a move down, more sellers
   const m = px(pair.base) / px(pair.quote), was = lastMid[pair.key]; lastMid[pair.key] = m
   const lean = was ? Math.sign(m - was) * 0.15 : 0
   return Math.random() < 0.5 + lean ? 'buy' : 'sell'
 }
-const pickUsd = (pair) => { const s = pair?.size_usd || SIZE; return Math.exp(Math.log(s.min) + Math.random() * Math.log(s.max / s.min)) }
+const pickUsd = (s) => { const b = normBounds(s); return !b ? NaN : b.max === b.min ? b.min : Math.exp(Math.log(b.min) + Math.random() * Math.log(b.max / b.min)) }
 
-let step = 0, stepStarted = now(), cleanSince = now(), holdReason = null, probeBase = null
+// Each rail ramps independently so an issue on one rail (e.g. in-tree watchtower/finality
+// latency) never throttles healthy rails (e.g. pure-LN or on-chain); host-level CPU pressure
+// still gates every rail together.
+const railState = Object.fromEntries(RAILS.map((r) => [r, { step: 0, stepStarted: now(), cleanSince: now(), holdReason: null }]))
+let probeBase = null
 const probes = []
-function launch (pair) {
-  const rail = pickRail(pair)
+function launch (pair, rail, sizeBounds) {
   // an in-tree trade waits for the operator's finality; Lightning and the chain do not, so they
   // go on at their own share while the anchor holds it (the share of the tree is not moved onto
   // them: each rail keeps the pace the mix gives it)
   if (rail === 'tree' && chainWait) { pausedSkipped++; return }
-  if (inFlight[rail] >= (LIMIT[rail] || 1)) { busySkipped[rail]++; return }
-  const side = pickSide(pair), usd = pickUsd(pair)
+  const pairKey = `${rail}:${pair.key}`
+  if (inFlight[rail] >= (LIMIT[rail] || 1) || inFlightPair.has(pairKey)) { busySkipped[rail]++; return }
+  const side = pickSide(pair), usd = pickUsd(sizeBounds)
   inFlight[rail]++
+  inFlightPair.add(pairKey)
   const t0 = now()
   trade(pair, rail, side, usd).then(
     (r) => record({ t: t0, pair: pair.key, rail, side: r.side || side, usd: Math.round((r.usd || usd) * 100) / 100, ok: true, ms: now() - t0, family: r.family }),
     (e) => record({ t: t0, pair: pair.key, rail, side, usd: Math.round(usd * 100) / 100, ok: false, ms: now() - t0, err: errText(e.message) }),
-  ).finally(() => { inFlight[rail]-- })
+  ).finally(() => { inFlight[rail]--; inFlightPair.delete(pairKey) })
 }
 
 // ---- the operator's finality (cfg.chain: its /v1/chain): while it waits on the Bitcoin anchor
@@ -221,7 +243,7 @@ function cpuPressure () {
 }
 
 // ---- the ramp's rules, over what happened lately
-function rules () {
+function globalRules () {
   const broken = []
   // The box is too busy when its tasks wait for a CPU: the kernel's CPU pressure, the share of the
   // last minute some task was ready and waiting. The load average counts every runnable task, a
@@ -234,30 +256,45 @@ function rules () {
     const load = os.loadavg()[0], cores = os.cpus().length
     if (load > RAMP.max_load_share * cores) broken.push(`load ${load.toFixed(1)} over ${Math.round(RAMP.max_load_share * 100)}% of ${cores} cores`)
   }
-  for (const rail of ['tree', 'pln', 'onchain']) {
-    const last = trades.filter((x) => x.rail === rail).slice(-50)
-    if (last.length >= 20) { const s = last.filter((x) => x.ok).length / last.length; if (s < RAMP.min_success) broken.push(`${rail} success ${(s * 100).toFixed(1)}%`) }
+  return broken
+}
+function railRules (rail) {
+  const broken = []
+  const last = trades.filter((x) => x.rail === rail).slice(-50)
+  if (last.length >= 20) {
+    const s = last.filter((x) => x.ok).length / last.length
+    if (s < RAMP.min_success) broken.push(`${rail} success ${(s * 100).toFixed(1)}%`)
   }
-  const tree = trades.filter((x) => x.rail === 'tree' && x.ok && x.t > now() - 15 * 60e3).map((x) => x.ms)
-  const p95 = pct(tree, 0.95)
-  if (tree.length >= 20 && p95 > RAMP.max_tree_p95_ms) broken.push(`in-tree p95 ${p95} ms`)
-  if (chainWait) broken.push(`PAUSE (in-tree only): the operator's finality waits on ${chainWait}`)
-  const lastProbes = probes.slice(-3).filter((x) => x.ok).map((x) => x.ms)
-  if (probeBase != null && lastProbes.length && Math.min(...lastProbes) > probeBase + RAMP.max_probe_worse_ms) broken.push(`a wallet's trade ${Math.min(...lastProbes)} ms, ${probeBase} ms at the first step`)
+  if (rail === 'tree') {
+    const tree = trades.filter((x) => x.rail === 'tree' && x.ok && x.t > now() - 15 * 60e3).map((x) => x.ms)
+    const p95 = pct(tree, 0.95)
+    if (tree.length >= 20 && p95 > RAMP.max_tree_p95_ms) broken.push(`in-tree p95 ${p95} ms`)
+    if (chainWait) broken.push(`PAUSE (in-tree only): the operator's finality waits on ${chainWait}`)
+    const lastProbes = probes.slice(-3).filter((x) => x.ok).map((x) => x.ms)
+    if (probeBase != null && lastProbes.length && Math.min(...lastProbes) > probeBase + RAMP.max_probe_worse_ms) {
+      broken.push(`a wallet's trade ${Math.min(...lastProbes)} ms, ${probeBase} ms at the first step`)
+    }
+  }
   return broken
 }
 function rampTick () {
-  const broken = rules()
-  if (broken.length) {
-    if (!holdReason) log('HOLD at step', step, `(${RAMP.steps[step]}):`, broken.join('; '))
-    holdReason = broken.join('; '); cleanSince = now()
-    const onlyPause = broken.every((b) => b.startsWith('PAUSE'))
-    if (!onlyPause && step > 0 && now() - stepStarted > 10 * 60e3) { step--; stepStarted = now(); log('HOLD: back to step', step, `(${RAMP.steps[step]})`) }
-    return
-  }
-  if (holdReason) { log('clear:', holdReason); holdReason = null }
-  if (step < RAMP.steps.length - 1 && now() - stepStarted > RAMP.step_minutes * 60e3 && now() - cleanSince > RAMP.clean_minutes * 60e3) {
-    step++; stepStarted = now(); cleanSince = now(); log('RAMP to step', step, `(${RAMP.steps[step]})`)
+  const gBroken = globalRules()
+  for (const rail of activeRails()) {
+    const st = railState[rail]
+    const broken = [...gBroken, ...railRules(rail)]
+    if (broken.length) {
+      if (!st.holdReason) log(`HOLD ${rail} at step`, st.step, `(${RAMP.steps[st.step]}):`, broken.join('; '))
+      st.holdReason = broken.join('; '); st.cleanSince = now()
+      const onlyPause = broken.every((b) => b.startsWith('PAUSE'))
+      if (!onlyPause && st.step > 0 && now() - st.stepStarted > 10 * 60e3) {
+        st.step--; st.stepStarted = now(); log(`HOLD ${rail}: back to step`, st.step, `(${RAMP.steps[st.step]})`)
+      }
+      continue
+    }
+    if (st.holdReason) { log(`clear ${rail}:`, st.holdReason); st.holdReason = null }
+    if (st.step < RAMP.steps.length - 1 && now() - st.stepStarted > RAMP.step_minutes * 60e3 && now() - st.cleanSince > RAMP.clean_minutes * 60e3) {
+      st.step++; st.stepStarted = now(); st.cleanSince = now(); log(`RAMP ${rail} to step`, st.step, `(${RAMP.steps[st.step]})`)
+    }
   }
 }
 async function probe () {
@@ -270,7 +307,7 @@ async function probe () {
     const [pay, receive, payT, payPx] = side === 'buy' ? [q.id, b.id, q, px(p.quote)] : [b.id, q.id, b, px(p.base)]
     if (!DRY) await walletTrade(p.wallet, pay, receive, Math.max(1, Math.round(usd / payPx * 10 ** payT.precision))); else await sleep(2500)
     probes.push({ t: t0, ok: true, ms: now() - t0 })
-    if (step === 0 && probeBase == null) probeBase = now() - t0
+    if (railState.tree.step === 0 && probeBase == null) probeBase = now() - t0
   } catch (e) { probes.push({ t: t0, ok: false, ms: now() - t0, err: e.message }) }
 }
 
@@ -284,19 +321,26 @@ function summary () {
   }
   for (const s of Object.values(per)) { s.usd24h = Math.round(s.usd24h); s.usd1h = Math.round(s.usd1h); s.pace_per_day = s.usd1h * 24 }
   const rails = {}
-  for (const rail of ['tree', 'pln', 'onchain']) {
+  const railSteps = {}
+  for (const rail of RAILS) {
+    const st = railState[rail]
     const r = trades.filter((x) => x.rail === rail && x.t > hour)
     const ok = r.filter((x) => x.ok)
-    rails[rail] = { trades1h: r.length, success: r.length ? +(ok.length / r.length).toFixed(4) : null, p50_ms: pct(ok.map((x) => x.ms), 0.5), p95_ms: pct(ok.map((x) => x.ms), 0.95),
+    rails[rail] = { step: st.step, share: RAMP.steps[st.step], hold: st.holdReason, trades1h: r.length, success: r.length ? +(ok.length / r.length).toFixed(4) : null, p50_ms: pct(ok.map((x) => x.ms), 0.5), p95_ms: pct(ok.map((x) => x.ms), 0.95),
       busy_skipped: busySkipped[rail], in_flight: inFlight[rail], top_errors: topErrors(r) }
+    railSteps[rail] = st.step
   }
-  const s = { at: new Date().toISOString(), step, share: RAMP.steps[step], hold: holdReason, cpu_pressure: cpuPressure(), load: os.loadavg().map((x) => +x.toFixed(2)), cores: os.cpus().length,
+  const active = activeRails()
+  const safeStep = active.length ? Math.min(...active.map((r) => railState[r].step)) : 0
+  const holdSummary = active.filter((r) => railState[r].holdReason).map((r) => `${r}: ${railState[r].holdReason}`).join(' | ') || null
+  const s = { at: new Date().toISOString(), step: safeStep, share: RAMP.steps[safeStep], hold: holdSummary, rail_steps: railSteps, cpu_pressure: cpuPressure(), load: os.loadavg().map((x) => +x.toFixed(2)), cores: os.cpus().length,
     probe_ms: probes.slice(-3).map((x) => (x.ok ? x.ms : 'failed')), probe_base_ms: probeBase, pairs: per, rails,
     paused: chainWait, tree_skipped_paused: pausedSkipped, dry_run: DRY }
   fs.writeFileSync(path.join(STATE, 'summary.json'), JSON.stringify(s, null, 1))
-  fs.writeFileSync(path.join(STATE, 'ramp.json'), JSON.stringify({ step, stepStarted, cleanSince, probeBase }))
+  fs.writeFileSync(path.join(STATE, 'ramp.json'), JSON.stringify({ step: safeStep, rail_steps: railSteps, probeBase }))
   const tot = Object.values(per).reduce((a, x) => a + x.usd1h, 0)
-  log(`step ${step} (${RAMP.steps[step]})${holdReason ? ' HOLD ' + holdReason : ''} | last hour $${tot.toLocaleString('en-US')} (pace $${(tot * 24).toLocaleString('en-US')}/day) | ` +
+  const stepStr = RAILS.map((r) => `${r}:${railState[r].step}(${RAMP.steps[railState[r].step]})${railState[r].holdReason ? '[HOLD]' : ''}`).join(' ')
+  log(`steps ${stepStr}${holdSummary ? ' | ' + holdSummary : ''} | last hour $${tot.toLocaleString('en-US')} (pace $${(tot * 24).toLocaleString('en-US')}/day) | ` +
     Object.entries(rails).map(([k, v]) => `${k} ${v.trades1h} ok ${v.success ?? '-'} p95 ${v.p95_ms ?? '-'} busy ${v.busy_skipped}`).join(' | ') + ` | load ${s.load[0]}`)
 }
 // The commonest errors: alike ones counted together (long hex ids, which differ trade to trade,
@@ -312,11 +356,19 @@ function topErrors (r) {
 }
 
 // ---- resume: what the last run reached, and the trades of the last day
-try { const r = JSON.parse(fs.readFileSync(path.join(STATE, 'ramp.json'), 'utf8')); step = Math.min(r.step, RAMP.steps.length - 1); probeBase = r.probeBase } catch {}
+try {
+  const r = JSON.parse(fs.readFileSync(path.join(STATE, 'ramp.json'), 'utf8'))
+  const maxStep = RAMP.steps.length - 1
+  for (const rail of RAILS) {
+    const saved = r.rail_steps && typeof r.rail_steps[rail] === 'number' ? r.rail_steps[rail] : r.step
+    if (typeof saved === 'number' && Number.isFinite(saved)) railState[rail].step = Math.max(0, Math.min(Math.floor(saved), maxStep))
+  }
+  probeBase = r.probeBase ?? null
+} catch {}
 try { for (const l of fs.readFileSync(tradesFile, 'utf8').split('\n')) { if (!l) continue; const x = JSON.parse(l); if (x.t > now() - 86400e3) trades.push(x) } } catch {}
-stepStarted = now(); cleanSince = now()
+for (const rail of RAILS) { railState[rail].stepStarted = now(); railState[rail].cleanSince = now() }
 log(`volume takers: ${PAIRS.length} pairs, $${cfg.usd_per_day_per_pair.toLocaleString('en-US')} a day each at full step, mean trade $${Math.round(meanSize)}, ` +
-  `mix ${JSON.stringify(MIX)}, ${wallets.length} in-tree wallets, step ${step} (${RAMP.steps[step]})${DRY ? ', DRY RUN' : ''}`)
+  `mix ${JSON.stringify(MIX)}, ${wallets.length} in-tree wallets, steps ${RAILS.map((r) => `${r}:${railState[r].step}(${RAMP.steps[railState[r].step]})`).join(' ')}${DRY ? ', DRY RUN' : ''}`)
 
 await readFeed()
 await readChain()
@@ -330,11 +382,21 @@ let stopping = false
 for (const s of ['SIGINT', 'SIGTERM']) process.on(s, () => { stopping = true; summary(); log('stopping: in-flight trades finish on their own'); setTimeout(() => process.exit(0), 2000) })
 const TICK = 250
 while (!stopping) {
-  const share = RAMP.steps[step]
   for (const pair of PAIRS) {
-    const target = (pair.usd_per_day ?? cfg.usd_per_day_per_pair) * share
-    const lambda = target / meanSizeOf(pair.size_usd || SIZE) / 86400   // trades a second
-    if (Math.random() < lambda * TICK / 1000) launch(pair)
+    const pairRails = pair.rails.filter((r) => (MIX[r] || 0) > 0 && (r !== 'tree' || wallets.length || DRY))
+    const mixSum = pairRails.reduce((s, r) => s + MIX[r], 0)
+    if (mixSum <= 0) continue
+    for (const rail of pairRails) {
+      const mult = railMultOf(rail)
+      if (mult <= 0) continue
+      const share = RAMP.steps[railState[rail].step]
+      const bounds = railSizeOf(pair, rail)
+      const mean = meanSizeOf(bounds)
+      if (!(mean > 0)) continue
+      const target = (pair.usd_per_day ?? cfg.usd_per_day_per_pair) * (MIX[rail] / mixSum) * share * mult
+      const lambda = target / mean / 86400   // trades a second
+      if (Math.random() < lambda * TICK / 1000) launch(pair, rail, bounds)
+    }
   }
   await sleep(TICK)
 }
