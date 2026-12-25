@@ -653,12 +653,17 @@ export function extractFlagValue (args, flag) {
   return val && val.trim() ? val.trim() : null
 }
 
-export function hasLiveWalletSpender (wallet, procRoot = '/proc') {
+export function hasLiveWalletSpender (wallet, procRoot = '/proc', keyFile = null) {
   if (!wallet) return true
   let entries
   // Fail closed if /proc cannot be enumerated or any existing process cannot be inspected.
   try { entries = fs.readdirSync(procRoot) } catch { return true }
   const me = String(process.pid)
+  const keyTargets = new Set()
+  if (keyFile) {
+    keyTargets.add(keyFile)
+    try { keyTargets.add(fs.realpathSync(keyFile)) } catch {}
+  }
   for (const ent of entries) {
     if (!/^\d+$/.test(ent) || ent === me) continue
     const pidDir = path.join(procRoot, ent)
@@ -678,8 +683,11 @@ export function hasLiveWalletSpender (wallet, procRoot = '/proc') {
     const argv = raw.toString('utf8').split('\0').filter(Boolean)
     if (!argv.length) continue
     const prog = path.basename(argv[0])
-    if (extractFlagValue(argv, '-seq-wallet') !== wallet) continue
-    if (prog === 'seqob-cli' && argv.includes('covfill')) return true
+    if (prog === 'seqob-cli' && argv.includes('covfill') && extractFlagValue(argv, '-seq-wallet') === wallet) return true
+    if (keyTargets.size && prog === 'seqob-cli' && argv.includes('lift')) {
+      const kf = extractFlagValue(argv, '-taker-key-file')
+      if (kf && (keyTargets.has(kf) || (() => { try { return keyTargets.has(fs.realpathSync(kf)) } catch { return false } })())) return true
+    }
   }
   return false
 }
@@ -863,16 +871,17 @@ async function crosserTake (pair, side, baseAtoms, families, extraAvoid = [], us
     if (avoid.length) args.push('-take-avoid', avoid.join(','))
     const sf = pair.spend_fee && typeof pair.spend_fee === 'object' ? pair.spend_fee[side] : pair.spend_fee
     if (sf != null) { const i = args.indexOf('-spend-fee'); if (i >= 0 && i + 1 < args.length) args[i + 1] = String(sf); else args.push('-spend-fee', String(sf)) }
-    // Covenant takes spend from the shared volume-taker RPC wallet (both pay asset and fallback fee
-    // asset); hold an exclusive kernel flock on WALLET_LOCK_PATH shared between Node's own OFD and
-    // the detached crosser's inherited fd 3, and verify no orphaned seqob-cli covfill from a prior
-    // double-crash is still active before spawning.
+    // On-chain takes (covenant and samechain) spend from the shared volume-taker wallet or
+    // interactive taker key; hold an exclusive kernel flock on WALLET_LOCK_PATH shared between
+    // Node's own OFD and the detached crosser's inherited fd 3, and verify no orphaned covfill
+    // or lift from a prior crash is still active before spawning.
     if (useWalletLock) {
       const seqWallet = extractFlagValue(args, '-seq-wallet')
-      if (!seqWallet) throw new Error('covenant take requires -seq-wallet for orphan spender guard')
+      const keyFile = extractFlagValue(args, '-taker-key-file')
+      if (!seqWallet) throw new Error('onchain take requires -seq-wallet for orphan spender guard')
       lock = await acquireWalletLock(WALLET_LOCK_PATH, 15)
-      if (hasLiveWalletSpender(seqWallet)) {
-        const err = new Error(`orphaned covfill still active for wallet ${seqWallet}`)
+      if (hasLiveWalletSpender(seqWallet, '/proc', keyFile)) {
+        const err = new Error(`orphaned onchain spender still active for wallet ${seqWallet}`)
         err.flockBusy = true
         throw err
       }
@@ -967,7 +976,7 @@ async function trade (pair, rail, side, usd) {
   }
   const onchainKey = `${pair.key}:${side}`
   const famList = onchainFamiliesOf(pair, side)
-  const usesWallet = famList.includes('covenant')
+  const usesWallet = famList.includes('covenant') || famList.includes('samechain')
   try {
     const r = await crosserTake(pair, side, atoms, famList.join(','), [], usesWallet)
     if (ONCHAIN_SETTLE_COOLDOWN_MS > 0) onchainSlotCooldown.set(onchainKey, now() + ONCHAIN_SETTLE_COOLDOWN_MS)
@@ -1016,7 +1025,7 @@ function launch (pair, rail, sizeBounds) {
   const slotKey = slotKeyOf(rail, pair.key, side)
   const pairSideKey = `${pair.key}:${side}`
   const payAsset = rail === 'onchain' ? payAssetOf(pair, side) : null
-  const usesCovenantWallet = rail === 'onchain' && onchainFamiliesOf(pair, side).includes('covenant')
+  const usesCovenantWallet = rail === 'onchain' && onchainFamiliesOf(pair, side).some((f) => f === 'covenant' || f === 'samechain')
   if (inFlightSlot.has(slotKey)) { busySkipped[rail]++; return }
   if (rail === 'pln' && (plnCooldown.isSlotCooling(pairSideKey) || plnCooldown.count(pairSideKey) >= PLN_MAX_AVOID)) { busySkipped.pln++; return }
   if (rail === 'onchain') {

@@ -1662,7 +1662,7 @@ def _live_wallet_spenders(wallet, proc_root="/proc"):
     """Return PIDs of any live (non-zombie) seqob-cli covfill or covenant seqob-crosser process
     targeting `wallet`. Called inside wallet.lock as a defense-in-depth guard so even if BOTH
     volume-takers AND seqob-crosser die unexpectedly while an orphaned seqob-cli covfill still
-    runs (without inheriting fd 3), recycle-bridged skips cleanly instead of racing the wallet.
+    runs (without inheriting fd 3), maintenance skips cleanly instead of racing the wallet.
     Fails closed (raises RuntimeError) if proc_root is unavailable or inspection hits a
     permission/IO error other than a vanished process (ENOENT/ESRCH)."""
     me = os.getpid()
@@ -1714,6 +1714,84 @@ def _live_wallet_spenders(wallet, proc_root="/proc"):
                 if arg.startswith("-take-families=") and "covenant" in arg.lower():
                     found.append(pid)
                     break
+    return found
+
+
+def _live_key_spenders(key_file, proc_root="/proc"):
+    """Return PIDs of any live (non-zombie) seqob-cli lift or samechain seqob-crosser process
+    targeting `-taker-key-file <key_file>`. Explicitly ignores non-samechain crossers (such as
+    `pureln` takes that inherit `-taker-key-file` from shared crosser.args), while treating a
+    missing `-take-families` flag fail-closed as a match. Fails closed on proc errors."""
+    if not key_file:
+        return []
+    me = os.getpid()
+    found = []
+    if not os.path.isdir(proc_root):
+        raise RuntimeError("process directory %s is unavailable; refusing to skip key spender check" % proc_root)
+    key_targets = {key_file}
+    try:
+        key_targets.add(os.path.realpath(key_file))
+    except OSError:
+        pass
+    for ent in os.listdir(proc_root):
+        if not ent.isdigit():
+            continue
+        pid = int(ent)
+        if pid == me:
+            continue
+        try:
+            with open(os.path.join(proc_root, ent, "stat"), "r") as sf:
+                st = sf.read()
+            rp = st.rfind(")")
+            if rp < 0:
+                raise RuntimeError("malformed %s/%s/stat while checking active key spenders" % (proc_root, ent))
+            state = st[rp + 2:].split(" ", 1)[0]
+            if state in ("Z", "X"):
+                continue
+            with open(os.path.join(proc_root, ent, "cmdline"), "rb") as cf:
+                raw = cf.read()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError as e:
+            raise RuntimeError("unable to inspect %s/%s for active key spenders: %s" % (proc_root, ent, e)) from e
+        argv = [x.decode("utf-8", "replace") for x in raw.split(b"\x00") if x]
+        if not argv:
+            continue
+        prog = os.path.basename(argv[0])
+        has_key = False
+        families_val = None
+        for i, arg in enumerate(argv):
+            cand_key = None
+            if arg == "-taker-key-file" and i + 1 < len(argv):
+                cand_key = argv[i + 1]
+            elif arg.startswith("-taker-key-file="):
+                cand_key = arg.split("=", 1)[1]
+            if cand_key:
+                if cand_key in key_targets:
+                    has_key = True
+                else:
+                    try:
+                        if os.path.realpath(cand_key) in key_targets:
+                            has_key = True
+                    except OSError:
+                        pass
+            if arg == "-take-families" and i + 1 < len(argv):
+                families_val = argv[i + 1]
+            elif arg.startswith("-take-families="):
+                families_val = arg.split("=", 1)[1]
+        if not has_key:
+            continue
+        if prog == "seqob-cli" and "lift" in argv:
+            found.append(pid)
+        elif prog == "seqob-crosser" and "-take" in argv:
+            # Shared crosser.args passes -taker-key-file to pureln takes too; match only when
+            # -take-families includes samechain (or when -take-families is absent, fail-closed).
+            if families_val is None:
+                found.append(pid)
+            else:
+                fams = {f.strip().lower() for f in families_val.split(",") if f.strip()}
+                if "samechain" in fams:
+                    found.append(pid)
     return found
 
 
@@ -1769,6 +1847,870 @@ def _fee_candidates_from_utxos(node, confirmed_utxos, used_fee_keys, exclude_ids
     return [(k, disp, aid, coins) for _, k, disp, aid, coins in ranked]
 
 
+def _load_and_validate_assets(assets_path, cmd_name):
+    """Load an assets file and validate canonical bridged asset definitions strictly: reject
+    duplicate ticker definitions, wrong canonical bridged IDs or precisions, or non-bridged rows
+    aliasing a bridged asset ID. Returns (assets_by_ticker, bridged_ids)."""
+    allowed_bridged = set(BRIDGED_ASSETS)
+    asset_rows = assets_of(assets_path)
+    assets = {}
+    for row in asset_rows:
+        if row["t"] in assets:
+            die("%s: duplicate ticker %s in %s" % (cmd_name, row["t"], assets_path))
+        assets[row["t"]] = {"t": row["t"], "feed": row["feed"], "id": str(row["id"]).lower(), "prec": int(row["prec"])}
+    missing_bridged = [k for k in sorted(allowed_bridged) if k not in assets]
+    if missing_bridged:
+        die("%s: assets file %s is missing bridged asset definitions: %s" % (cmd_name, assets_path, ", ".join(missing_bridged)))
+    for k, spec in sorted(BRIDGED_ASSETS.items()):
+        row = assets[k]
+        if row["id"] != spec["id"] or row["prec"] != spec["prec"]:
+            die("%s: %s in %s does not match canonical bridged asset (%s prec %d)" % (
+                cmd_name, k, assets_path, spec["id"], spec["prec"]))
+    bridged_ids = {spec["id"] for spec in BRIDGED_ASSETS.values()}
+    for row in assets.values():
+        if row["t"] not in allowed_bridged and row["id"] in bridged_ids:
+            die("%s: non-bridged asset %s in %s aliases a bridged asset ID" % (cmd_name, row["t"], assets_path))
+    return assets, bridged_ids
+
+
+_B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+_SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+
+
+def _b58check(payload):
+    """Base58Check encode `payload` bytes (used for WIF encoding without external deps)."""
+    import hashlib
+    chk = hashlib.sha256(hashlib.sha256(payload).digest()).digest()[:4]
+    data = payload + chk
+    n = int.from_bytes(data, "big")
+    out = []
+    while n > 0:
+        n, rem = divmod(n, 58)
+        out.append(_B58_ALPHABET[rem])
+    for b in data:
+        if b == 0:
+            out.append("1")
+        else:
+            break
+    return "".join(reversed(out))
+
+
+def _load_taker_key_wif(key_file, testnet=True):
+    """Read a seqob-cli taker-key file (`priv <64-hex>`) safely using O_NOFOLLOW | O_NONBLOCK and
+    S_ISREG, and return its compressed WIF string without ever printing or logging key material."""
+    import stat
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(key_file, flags)
+    except OSError as e:
+        die("consolidate-taker: cannot open key file %s: %s" % (key_file, e))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            die("consolidate-taker: key file %s is not a regular file" % key_file)
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            raw = fh.read(4096)
+    except SystemExit:
+        raise
+    except Exception as e:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        die("consolidate-taker: failed reading key file %s: %s" % (key_file, e))
+    priv_hex = None
+    for line in raw.splitlines():
+        parts = line.strip().split()
+        if len(parts) == 2 and parts[0] == "priv":
+            priv_hex = parts[1]
+            break
+    if not priv_hex or not re.fullmatch(r"[0-9a-fA-F]{64}", priv_hex):
+        die("consolidate-taker: key file %s does not contain a valid 32-byte hex `priv` entry" % key_file)
+    scalar = int(priv_hex, 16)
+    if scalar <= 0 or scalar >= _SECP256K1_N:
+        die("consolidate-taker: key file %s contains out-of-range secp256k1 scalar" % key_file)
+    prefix = b"\xef" if testnet else b"\x80"
+    return _b58check(prefix + bytes.fromhex(priv_hex) + b"\x01")
+
+
+def _split_atoms_even(total_atoms, count, min_output_atoms=546):
+    """Split `total_atoms` into up to `count` even outputs, each >= `min_output_atoms`.
+    Returns [] when `total_atoms < min_output_atoms`."""
+    if not isinstance(total_atoms, int) or not isinstance(count, int) or not isinstance(min_output_atoms, int):
+        raise ValueError("total_atoms, count, and min_output_atoms must be integers")
+    if count < 1 or min_output_atoms < 1:
+        raise ValueError("count and min_output_atoms must be >= 1")
+    if total_atoms < min_output_atoms:
+        return []
+    n = max(1, min(count, total_atoms // min_output_atoms))
+    per, rem = divmod(total_atoms, n)
+    return [per + (1 if i < rem else 0) for i in range(n)]
+
+
+def _estimate_explicit_fee_atoms(n_inputs, n_outputs, fee_rate_value, min_relay_fee_units=1e-6, multiplier=3.0):
+    """Estimate a safe explicit fee (in asset atoms) for a P2WPKH Elements transaction with
+    `n_inputs` inputs and `n_outputs` value outputs (plus 1 explicit fee output), given the node's
+    `getfeeexchangerates` value for the fee asset and reference min relay fee (in ref units/kvB)."""
+    import math
+    if n_inputs < 1 or n_outputs < 1:
+        raise ValueError("n_inputs and n_outputs must be >= 1")
+    if float(fee_rate_value) <= 0:
+        raise ValueError("fee_rate_value must be positive")
+    est_vbytes = 100 + 75 * int(n_inputs) + 75 * (int(n_outputs) + 1)
+    ref_rate_per_kvb = max(float(min_relay_fee_units), 2e-6) * float(multiplier)
+    ref_fee_atoms = math.ceil(ref_rate_per_kvb * NODE_ATOMS * est_vbytes / 1000.0)
+    return max(1, math.ceil(ref_fee_atoms * NODE_ATOMS / float(fee_rate_value)))
+
+
+def _resolve_non_bridged_fee_rate(aid, rates, id2label, label2id, bridged_ids):
+    """If `aid` is an accepted non-bridged fee asset in `rates`, return
+    (rpc_fee_key, display_name, rate_float); otherwise return None."""
+    aid_l = str(aid).lower()
+    if aid_l in bridged_ids:
+        return None
+    bridged_re = re.compile(r"^(USDC|EURC)", re.I)
+    for rate_key, rate in (rates or {}).items():
+        if not rate or float(rate) <= 0:
+            continue
+        r_aid = label2id.get(rate_key, str(rate_key).lower())
+        if r_aid != aid_l:
+            continue
+        key = id2label.get(aid_l, rate_key)
+        if bridged_re.match(key) or bridged_re.match(rate_key):
+            return None
+        return (key, key if key != aid_l else aid_l[:8], float(rate))
+    return None
+
+
+def _consolidate_plan_with_kept(
+    utxos_by_asset,
+    max_total_utxos=160,
+    max_asset_utxos=30,
+    target_outputs_by_asset=None,
+    default_target_outputs=8,
+    max_inputs_per_tx=100,
+    min_utxo_atoms=546,
+    keep_confirmed_by_asset=None,
+    keep_reserve_atoms_by_asset=None,
+    max_outputs_per_tx=None,
+):
+    """Internal planner returning (plan_dict, kept_outpoints_set) so callers can avoid spending
+    deliberately preserved confirmed coins as external fee inputs. When `max_outputs_per_tx=1`
+    (required for single-address consolidations because Elements `createrawtransaction` forbids
+    duplicate `(address, asset)` outputs), splits inputs into up to `batch_target_total` disjoint
+    1-output transactions."""
+    import math
+
+    if max_total_utxos < 1 or max_asset_utxos < 1 or default_target_outputs < 1 or max_inputs_per_tx < 2 or min_utxo_atoms < 1:
+        raise ValueError("invalid consolidate_plan threshold")
+    if max_outputs_per_tx is not None and max_outputs_per_tx < 1:
+        raise ValueError("invalid max_outputs_per_tx: %r" % (max_outputs_per_tx,))
+    elig_by_asset = {
+        aid: [u for u in coins if int(round(float(u["amount"]) * NODE_ATOMS)) >= min_utxo_atoms]
+        for aid, coins in utxos_by_asset.items()
+    }
+    # Base total trigger on consolidatable (non-dust) UTXOs so unsweepable third-party dust
+    # cannot force repeated fee-burning re-consolidations of healthy assets; raw total bloat is
+    # warned separately in cmd_consolidate_taker.
+    total_elig = sum(len(v) for v in elig_by_asset.values())
+    over_total = total_elig > max_total_utxos
+    plan = {}
+    kept_ops = set()
+    target_map = target_outputs_by_asset or {}
+    keep_map = keep_confirmed_by_asset or {}
+    reserve_map = keep_reserve_atoms_by_asset or {}
+
+    for aid, all_coins in utxos_by_asset.items():
+        target_out = int(target_map.get(aid, default_target_outputs))
+        if target_out < 1:
+            raise ValueError("invalid target_outputs for %s: %r" % (aid, target_out))
+        elig = elig_by_asset[aid]
+        if not elig:
+            continue
+
+        # Compute preserved confirmed coins for EVERY asset unconditionally (even assets below
+        # consolidation thresholds) so external fee selection does not consume a non-consolidating
+        # asset's last confirmed coins while unprotected fee coins exist.
+        reserve_atoms = int(reserve_map.get(aid, 0))
+        keep_n = int(keep_map.get(aid, 0))
+        kept_list = []
+        spendable_pool = list(elig)
+        if reserve_atoms > 0:
+            # For consolidation, prefer the FEWEST coins covering `reserve_atoms` (smallest single
+            # coin >= reserve_atoms, else largest coins first) so small fragments get swept cleanly
+            # while the confirmed reserve never drops below `reserve_atoms`.
+            elig_entries = [(int(round(float(u["amount"]) * NODE_ATOMS)), u) for u in elig]
+            if sum(amt for amt, _ in elig_entries) < reserve_atoms:
+                # Total confirmed balance is below reserve_atoms: leave every coin untouched.
+                for u in elig:
+                    kept_ops.add((u["txid"], int(u["vout"])))
+                continue
+            singles = [(amt, u) for amt, u in elig_entries if amt >= reserve_atoms]
+            if singles:
+                kept_list = [min(singles, key=lambda x: (x[0], x[1].get("txid", ""), int(x[1].get("vout", 0))))[1]]
+            else:
+                acc = 0
+                kept_list = []
+                for amt, u in sorted(elig_entries, key=lambda x: (x[0], x[1].get("txid", ""), int(x[1].get("vout", 0))), reverse=True):
+                    kept_list.append(u)
+                    acc += amt
+                    if acc >= reserve_atoms:
+                        break
+            kept_keys = {(u["txid"], int(u["vout"])) for u in kept_list}
+            spendable_pool = [u for u in elig if (u["txid"], int(u["vout"])) not in kept_keys]
+        elif keep_n > 0:
+            desc = sorted(elig, key=lambda u: float(u["amount"]), reverse=True)
+            if len(desc) > target_out + keep_n:
+                kept_list = desc[:keep_n]
+                spendable_pool = desc[keep_n:]
+            else:
+                kept_list = desc[:min(keep_n, len(desc))]
+                spendable_pool = desc[len(kept_list):]
+
+        for u in kept_list:
+            kept_ops.add((u["txid"], int(u["vout"])))
+
+        if not (len(elig) > max_asset_utxos or (over_total and len(elig) > target_out)):
+            continue
+        if len(elig) <= target_out or len(elig) < 2:
+            continue
+
+        # If reserve/keep consumed too many coins on a marginally over-target core asset, relax
+        # keep_n down to 1 coin (never relaxing bridged reserve_atoms).
+        if reserve_atoms <= 0 and keep_n > 1 and len(spendable_pool) <= max(1, target_out - len(kept_list)) and target_out > 1:
+            desc = sorted(elig, key=lambda u: float(u["amount"]), reverse=True)
+            for u in kept_list[1:]:
+                kept_ops.discard((u["txid"], int(u["vout"])))
+            kept_list = desc[:1]
+            spendable_pool = desc[1:]
+
+        kept_count = len(kept_list)
+        batch_target_total = max(1, target_out - kept_count)
+        if len(spendable_pool) <= batch_target_total or len(spendable_pool) < 2:
+            continue
+
+        # Sort smallest-first so small fragments are swept cleanly together.
+        spendable_pool.sort(key=lambda u: (float(u["amount"]), u.get("txid", ""), int(u.get("vout", 0))))
+        min_batches_in = max(1, math.ceil(len(spendable_pool) / max_inputs_per_tx))
+        if max_outputs_per_tx is not None:
+            # Spread desired outputs across disjoint transactions respecting max_outputs_per_tx
+            # while ensuring every batch still has at least 2 inputs to strictly reduce UTXOs.
+            min_batches_out = max(1, math.ceil(batch_target_total / max_outputs_per_tx))
+            max_reducing_batches = max(1, len(spendable_pool) // 2)
+            n_batches = max(min_batches_in, min(min_batches_out, max_reducing_batches))
+        else:
+            n_batches = min_batches_in
+        q, rem = divmod(len(spendable_pool), n_batches)
+        batches = []
+        idx = 0
+        if n_batches >= batch_target_total:
+            out_counts = [1] * n_batches
+        else:
+            bo, ro = divmod(batch_target_total, n_batches)
+            out_counts = [bo + (1 if i < ro else 0) for i in range(n_batches)]
+            if max_outputs_per_tx is not None:
+                out_counts = [min(o, max_outputs_per_tx) for o in out_counts]
+        for i in range(n_batches):
+            sz = q + (1 if i < rem else 0)
+            chunk = spendable_pool[idx:idx + sz]
+            idx += sz
+            out_n = out_counts[i]
+            if len(chunk) >= 2 and len(chunk) > out_n:
+                batches.append((chunk, out_n))
+        if batches:
+            plan[aid] = batches
+    return plan, kept_ops
+
+
+def consolidate_plan(
+    utxos_by_asset,
+    max_total_utxos=160,
+    max_asset_utxos=30,
+    target_outputs_by_asset=None,
+    default_target_outputs=8,
+    max_inputs_per_tx=100,
+    min_utxo_atoms=546,
+    keep_confirmed_by_asset=None,
+    keep_reserve_atoms_by_asset=None,
+    max_outputs_per_tx=None,
+):
+    """Compute per-asset consolidation batches for confirmed, unlocked UTXOs.
+    Triggered whenever total confirmed eligible UTXOs > `max_total_utxos` OR any single asset has >
+    `max_asset_utxos` confirmed eligible UTXOs. Consolidates non-dust (`>= min_utxo_atoms`) UTXOs
+    per fragmented asset into disjoint batches of at most `max_inputs_per_tx` inputs each, targeting
+    `target_outputs_by_asset[aid]` outputs total while strictly preserving confirmed reserve / live
+    coins (`keep_confirmed_by_asset` or `keep_reserve_atoms_by_asset`). Every returned batch
+    strictly reduces UTXO count (len(inputs) > out_n).
+    Returns {aid: [(batch_utxos, batch_out_count), ...]}."""
+    plan, _ = _consolidate_plan_with_kept(
+        utxos_by_asset,
+        max_total_utxos=max_total_utxos,
+        max_asset_utxos=max_asset_utxos,
+        target_outputs_by_asset=target_outputs_by_asset,
+        default_target_outputs=default_target_outputs,
+        max_inputs_per_tx=max_inputs_per_tx,
+        min_utxo_atoms=min_utxo_atoms,
+        keep_confirmed_by_asset=keep_confirmed_by_asset,
+        keep_reserve_atoms_by_asset=keep_reserve_atoms_by_asset,
+        max_outputs_per_tx=max_outputs_per_tx,
+    )
+    return plan
+
+
+def cmd_consolidate_taker(a):
+    """Consolidate fragmented confirmed, unlocked, non-dust UTXOs on BOTH the interactive taker
+    address (tb1qh8ascmx..., keeping it far below Esplora's 500 UTXO limit) and the volume-taker
+    RPC wallet on dexnode. Acquires wallet.lock and checks separately for live samechain key
+    spenders vs covfill wallet spenders. Never mints, never pays fees in USDC.e or EURC.e, and
+    never sends funds outside volume-taker / its configured interactive address."""
+    import math
+
+    allowed_wallets = {"volume-taker"}
+    if a.wallet not in allowed_wallets or a.wallet in ALLOWED_SOURCES or REFUSED.search(a.wallet):
+        die("consolidate-taker may only touch %s, refused wallet %s" % (", ".join(sorted(allowed_wallets)), a.wallet))
+    for name, val, lo, hi in (
+        ("max_total_utxos", a.max_total_utxos, 16, 10000),
+        ("max_asset_utxos", a.max_asset_utxos, 4, 5000),
+        ("core_outputs", a.core_outputs, 1, 32),
+        ("bridged_outputs", a.bridged_outputs, 1, 16),
+        ("max_inputs_per_tx", a.max_inputs_per_tx, 2, 200),
+        ("min_utxo_atoms", a.min_utxo_atoms, 1, 100000000),
+    ):
+        if isinstance(val, bool) or not isinstance(val, int) or val < lo or val > hi:
+            die("invalid --%s: %r" % (name.replace("_", "-"), val))
+    if not math.isfinite(a.lock_wait_seconds) or a.lock_wait_seconds < 0.0:
+        die("invalid --lock-wait-seconds: %r" % (a.lock_wait_seconds,))
+    if not math.isfinite(a.bridged_reserve_units) or a.bridged_reserve_units < 0.0:
+        die("invalid --bridged-reserve-units: %r" % (a.bridged_reserve_units,))
+    if not a.lock_file:
+        die("consolidate-taker: --lock-file must be non-empty")
+
+    with open(a.targets) as tfh:
+        tcfg = json.load(tfh)
+    expected = (tcfg.get("consumers", {}).get("volume-taker-interactive") or {}).get("address", "")
+    if not expected or a.address != expected:
+        die("consolidate-taker address %s does not match volume-taker-interactive in %s" % (a.address, a.targets))
+
+    assets, bridged_ids = _load_and_validate_assets(a.assets, "consolidate-taker")
+    id2ticker = {row["id"]: t for t, row in assets.items()}
+
+    # Validate key file format upfront when provided (without logging key material).
+    taker_wif = _load_taker_key_wif(a.key_file) if a.key_file else None
+    run_interactive = bool(taker_wif) or a.dry_run
+
+    node_labels = labels(a.node)
+    for k, spec in sorted(BRIDGED_ASSETS.items()):
+        if k in node_labels and str(node_labels[k]).lower() != spec["id"]:
+            die("consolidate-taker: node label %s (%s) does not match canonical bridged asset %s" % (
+                k, node_labels[k], spec["id"]))
+    id2label = {v.lower(): k for k, v in node_labels.items()}
+    label2id = {k: v.lower() for k, v in node_labels.items()}
+
+    if a.dry_run:
+        if a.wallet not in rpc(a.node, "listwallets"):
+            die("consolidate-taker: wallet %s is not loaded on %s (dry-run will not load it)" % (a.wallet, a.node))
+    else:
+        state = ensure_loaded(a.node, a.wallet)
+        if state == "absent":
+            die("consolidate-taker: wallet %s does not exist on %s" % (a.wallet, a.node))
+
+    addr_info = rpc(a.node, "getaddressinfo", [a.address], a.wallet)
+    if addr_info.get("ismine"):
+        die("consolidate-taker: interactive address %s belongs to wallet %s" % (a.address, a.wallet))
+    interactive_spk = None
+    if run_interactive:
+        val_addr = rpc(a.node, "validateaddress", [a.address])
+        if not val_addr.get("isvalid") or not val_addr.get("scriptPubKey"):
+            die("consolidate-taker: invalid interactive address %s" % a.address)
+        interactive_spk = val_addr["scriptPubKey"]
+
+    # Step 1: When interactive consolidation is enabled (or dry-run), scan interactive address
+    # OUTSIDE wallet.lock so slow scans never block takes. If --key-file "" was passed in live
+    # mode, skip interactive scanning completely so wallet consolidation remains independent.
+    lock_fh = None
+    scan_res = None
+    scan_bestblock = None
+    if run_interactive:
+        for scan_attempt in range(2):
+            _SCANS.pop((a.node, a.address), None)
+            onchain_at(a.node, a.address, next(iter(bridged_ids)))
+            scan_res = _SCANS.get((a.node, a.address)) or {}
+            scan_bestblock = scan_res.get("bestblock")
+            if not isinstance(scan_bestblock, str) or not re.fullmatch(r"[0-9a-f]{64}", scan_bestblock.lower()):
+                die("consolidate-taker: scantxoutset returned no valid bestblock for %s" % a.address)
+            scan_bestblock = scan_bestblock.lower()
+            lock_fh = _acquire_wallet_lock(a.lock_file, a.lock_wait_seconds)
+            if lock_fh is None:
+                print("  consolidate-taker: %s busy; skipped" % a.lock_file)
+                return
+            try:
+                hdr = rpc(a.node, "getblockheader", [scan_bestblock])
+                if int(hdr.get("confirmations", -1)) >= 1:
+                    break
+            except Exception:
+                pass
+            lock_fh.close()
+            lock_fh = None
+            if scan_attempt == 1:
+                die("consolidate-taker: scantxoutset bestblock %s orphaned by reorg after rescan" % scan_bestblock)
+    else:
+        print("  consolidate interactive %s: skipped (no --key-file)" % a.address)
+        lock_fh = _acquire_wallet_lock(a.lock_file, a.lock_wait_seconds)
+        if lock_fh is None:
+            print("  consolidate-taker: %s busy; skipped" % a.lock_file)
+            return
+
+    try:
+        # Gate interactive and wallet phases independently so a live samechain lift does not
+        # block wallet consolidation and a live covfill does not block interactive consolidation.
+        key_spenders = _live_key_spenders(a.key_file) if (run_interactive and a.key_file) else []
+        wallet_spenders = _live_wallet_spenders(a.wallet)
+        if key_spenders:
+            print("  consolidate interactive %s: active samechain spender pid(s) %s; skipped" % (
+                a.address, ",".join(str(p) for p in key_spenders)))
+        if wallet_spenders:
+            print("  consolidate wallet %s: active wallet spender pid(s) %s; skipped" % (
+                a.wallet, ",".join(str(p) for p in wallet_spenders)))
+
+        rates = rpc(a.node, "getfeeexchangerates")
+        mi = rpc(a.node, "getmempoolinfo")
+        ni = rpc(a.node, "getnetworkinfo")
+        min_relay_fee = max(float(mi.get("mempoolminfee") or 1e-6), float(ni.get("relayfee") or 1e-6))
+
+        target_outputs = {aid: a.bridged_outputs for aid in bridged_ids}
+        min_output_atoms = max(546, a.min_utxo_atoms)
+        failed = False
+
+        # ---- Phase 1: Interactive address (tb1qh8ascmx...) consolidation
+        if run_interactive and not key_spenders:
+            raw_unspents = scan_res.get("unspents", [])
+            conf_count = sum(1 for u in raw_unspents if "assetcommitment" in u or "amountcommitment" in u)
+            addr_utxos = [
+                u for u in raw_unspents
+                if "asset" in u and "amount" in u and "assetcommitment" not in u and "amountcommitment" not in u
+            ]
+            dust_count = sum(1 for u in addr_utxos if int(round(float(u["amount"]) * NODE_ATOMS)) < a.min_utxo_atoms)
+            addr_by_asset = {}
+            for u in addr_utxos:
+                aid = str(u["asset"]).lower()
+                addr_by_asset.setdefault(aid, []).append(u)
+            addr_keep = {aid: (1 if aid in bridged_ids else 2) for aid in addr_by_asset}
+            # Elements createrawtransaction forbids duplicate (address, asset) outputs, so single-
+            # address interactive consolidations use max_outputs_per_tx=1 (splitting into disjoint
+            # 1-output txs to form the target fan; bridged batches emit 1 bridged output + 1
+            # different-asset fee-change output to a.address, which Elements explicitly allows).
+            addr_plan, addr_kept_ops = _consolidate_plan_with_kept(
+                addr_by_asset,
+                max_total_utxos=a.max_total_utxos,
+                max_asset_utxos=a.max_asset_utxos,
+                target_outputs_by_asset=target_outputs,
+                default_target_outputs=a.core_outputs,
+                max_inputs_per_tx=a.max_inputs_per_tx,
+                min_utxo_atoms=a.min_utxo_atoms,
+                keep_confirmed_by_asset=addr_keep,
+                max_outputs_per_tx=1,
+            )
+            addr_max = max((len(v) for v in addr_by_asset.values()), default=0)
+            if not addr_plan:
+                if len(raw_unspents) > a.max_total_utxos:
+                    print("  WARNING consolidate interactive %s: %d raw UTXOs (> max_total=%d, explicit=%d, dust=%d, confidential=%d, assets=%d) with no consolidatable batches" % (
+                        a.address, len(raw_unspents), a.max_total_utxos, len(addr_utxos), dust_count, conf_count, len(addr_by_asset)))
+                else:
+                    print("  consolidate interactive %s: %d confirmed UTXOs (max_asset=%d) ok" % (a.address, len(raw_unspents), addr_max))
+            elif a.dry_run:
+                summary_parts = [
+                    "%s:%d->%d(%dtx)" % (
+                        id2ticker.get(aid, id2label.get(aid, aid[:8])),
+                        sum(len(b) for b, _ in bs),
+                        sum(o for _, o in bs),
+                        len(bs),
+                    )
+                    for aid, bs in sorted(addr_plan.items())
+                ]
+                print("  consolidate interactive %s: would consolidate (%d confirmed, max_asset=%d): %s" % (
+                    a.address, len(raw_unspents), addr_max, ", ".join(summary_parts)))
+            else:
+                # Verify each UTXO on the interactive address is still unspent in mempool via gettxout.
+                live_addr_by_asset = {}
+                dropped_mempool = 0
+                for aid, coins in addr_by_asset.items():
+                    live_coins = []
+                    for u in coins:
+                        gto = rpc(a.node, "gettxout", [u["txid"], int(u["vout"]), True])
+                        if gto is None:
+                            dropped_mempool += 1
+                            continue
+                        live_coins.append(u)
+                    if live_coins:
+                        live_addr_by_asset[aid] = live_coins
+                if dropped_mempool:
+                    addr_plan, addr_kept_ops = _consolidate_plan_with_kept(
+                        live_addr_by_asset,
+                        max_total_utxos=a.max_total_utxos,
+                        max_asset_utxos=a.max_asset_utxos,
+                        target_outputs_by_asset=target_outputs,
+                        default_target_outputs=a.core_outputs,
+                        max_inputs_per_tx=a.max_inputs_per_tx,
+                        min_utxo_atoms=a.min_utxo_atoms,
+                        keep_confirmed_by_asset={aid: (1 if aid in bridged_ids else 2) for aid in live_addr_by_asset},
+                        max_outputs_per_tx=1,
+                    )
+                # Process bridged assets FIRST so any non-bridged fee UTXO they consume is marked
+                # used before core assets consolidate.
+                ordered_aids = sorted(addr_plan.keys(), key=lambda x: (0 if x in bridged_ids else 1, id2ticker.get(x, x)))
+                used_addr_ops = set()
+                abort_addr = False
+                for aid in ordered_aids:
+                    if abort_addr:
+                        break
+                    disp = id2ticker.get(aid, id2label.get(aid, aid[:8]))
+                    self_fee = _resolve_non_bridged_fee_rate(aid, rates, id2label, label2id, bridged_ids)
+                    txids = []
+                    in_count = 0
+                    out_count = 0
+                    fee_used_name = self_fee[1] if self_fee else "external"
+                    for batch_utxos, out_n in addr_plan[aid]:
+                        if abort_addr:
+                            break
+                        coins = [u for u in batch_utxos if (u["txid"], int(u["vout"])) not in used_addr_ops]
+                        if len(coins) < 2 or len(coins) <= out_n:
+                            continue
+                        total_atoms = sum(int(round(float(u["amount"]) * NODE_ATOMS)) for u in coins)
+                        signed_hex = None
+                        chosen_fee_coin = None
+                        batch_out_n = out_n
+                        last_err = None
+                        for mult in (3.0, 9.0):
+                            if self_fee is not None:
+                                _, fee_disp, rate_val = self_fee
+                                fee_used_name = fee_disp
+                                fee_atoms = _estimate_explicit_fee_atoms(len(coins), out_n, rate_val, min_relay_fee, multiplier=mult)
+                                # Strictly proportional fee cap (<= 5% of batch value) so corrupted
+                                # exchange rates or uneconomic dust batches never burn large shares.
+                                max_safe_fee = max(1, total_atoms // 20)
+                                if fee_atoms > max_safe_fee:
+                                    last_err = "fee %d exceeds 5%% safety cap %d for %s batch (%d atoms)" % (fee_atoms, max_safe_fee, disp, total_atoms)
+                                    break
+                                splits = _split_atoms_even(total_atoms - fee_atoms, out_n, min_output_atoms)
+                                if not splits or len(coins) <= len(splits):
+                                    last_err = "insufficient atoms (%d) after fee (%d)" % (total_atoms, fee_atoms)
+                                    break
+                                inputs = [{"txid": u["txid"], "vout": int(u["vout"])} for u in coins]
+                                outputs = [{a.address: float("%.8f" % (amt / NODE_ATOMS)), "asset": aid} for amt in splits]
+                                outputs.append({"fee": float("%.8f" % (fee_atoms / NODE_ATOMS)), "fee_asset": aid})
+                                prevtxs = [
+                                    {"txid": u["txid"], "vout": int(u["vout"]), "scriptPubKey": interactive_spk,
+                                     "amount": float("%.8f" % float(u["amount"]))}
+                                    for u in coins
+                                ]
+                                batch_out_n = len(splits)
+                            else:
+                                # Bridged or non-fee asset: NEVER pay fee in USDC.e/EURC.e! Prefer
+                                # non-preserved confirmed non-bridged fee coins on a.address first,
+                                # falling back to non-bridged preserved coins only if needed.
+                                splits = _split_atoms_even(total_atoms, out_n, min_output_atoms)
+                                if not splits or len(coins) <= len(splits):
+                                    last_err = "insufficient bridged atoms (%d) for consolidation" % total_atoms
+                                    break
+                                live_flat = [u for c_list in live_addr_by_asset.values() for u in c_list]
+                                picked = None
+                                for excl_ops in (used_addr_ops | addr_kept_ops, used_addr_ops):
+                                    fee_cands = _fee_candidates_from_utxos(a.node, live_flat, excl_ops, bridged_ids | {aid})
+                                    for _, f_disp, f_aid, f_coins in fee_cands:
+                                        f_info = _resolve_non_bridged_fee_rate(f_aid, rates, id2label, label2id, bridged_ids)
+                                        if not f_info:
+                                            continue
+                                        fee_atoms = _estimate_explicit_fee_atoms(len(coins) + 1, len(splits) + 1, f_info[2], min_relay_fee, multiplier=mult)
+                                        for fc in f_coins:
+                                            fc_atoms = int(round(float(fc["amount"]) * NODE_ATOMS))
+                                            max_fee_coin = max(1, fc_atoms // 20)
+                                            if fee_atoms <= max_fee_coin and fc_atoms >= fee_atoms + min_output_atoms:
+                                                picked = (f_disp, f_aid, fc, fc_atoms, fee_atoms)
+                                                break
+                                        if picked:
+                                            break
+                                    if picked:
+                                        break
+                                if not picked:
+                                    last_err = "no unused confirmed non-bridged fee UTXO on %s" % a.address
+                                    break
+                                fee_used_name, f_aid, fc, fc_atoms, fee_atoms = picked
+                                chosen_fee_coin = fc
+                                all_in = coins + [fc]
+                                inputs = [{"txid": u["txid"], "vout": int(u["vout"])} for u in all_in]
+                                outputs = [{a.address: float("%.8f" % (amt / NODE_ATOMS)), "asset": aid} for amt in splits]
+                                outputs.append({a.address: float("%.8f" % ((fc_atoms - fee_atoms) / NODE_ATOMS)), "asset": f_aid})
+                                outputs.append({"fee": float("%.8f" % (fee_atoms / NODE_ATOMS)), "fee_asset": f_aid})
+                                prevtxs = [
+                                    {"txid": u["txid"], "vout": int(u["vout"]), "scriptPubKey": interactive_spk,
+                                     "amount": float("%.8f" % float(u["amount"]))}
+                                    for u in all_in
+                                ]
+                                batch_out_n = len(splits)
+                            try:
+                                raw = rpc(a.node, "createrawtransaction", [inputs, outputs])
+                                s_tx = rpc(a.node, "signrawtransactionwithkey", [raw, [taker_wif], prevtxs])
+                                if not s_tx.get("complete"):
+                                    raise RuntimeError("signrawtransactionwithkey incomplete: %s" % s_tx.get("errors"))
+                                acc = rpc(a.node, "testmempoolaccept", [[s_tx["hex"]]])[0]
+                                if acc.get("allowed"):
+                                    signed_hex = s_tx["hex"]
+                                    break
+                                rej = str(acc.get("reject-reason") or "rejected")
+                                last_err = rej
+                                if "fee" not in rej.lower():
+                                    break
+                            except Exception as e:  # noqa: BLE001
+                                last_err = str(e)
+                                break
+                        if not signed_hex:
+                            print("  consolidate interactive %s (%s): build failed: %s" % (disp, a.address, str(last_err)[:160]))
+                            failed = True
+                            continue
+                        # Re-verify no samechain lift started and scan_bestblock is still active.
+                        live_now = _live_key_spenders(a.key_file)
+                        if live_now:
+                            print("  consolidate interactive %s: samechain spender pid(s) %s appeared; stopping interactive phase" % (
+                                disp, ",".join(str(p) for p in live_now)))
+                            abort_addr = True
+                            break
+                        try:
+                            hdr_now = rpc(a.node, "getblockheader", [scan_bestblock])
+                            if int(hdr_now.get("confirmations", -1)) < 1:
+                                raise RuntimeError("block %s orphaned mid-run" % scan_bestblock[:12])
+                        except Exception as e:  # noqa: BLE001
+                            print("  consolidate interactive %s: chain recheck failed; stopping: %s" % (disp, str(e)[:160]))
+                            failed = True
+                            abort_addr = True
+                            break
+                        for u in coins:
+                            used_addr_ops.add((u["txid"], int(u["vout"])))
+                        if chosen_fee_coin is not None:
+                            used_addr_ops.add((chosen_fee_coin["txid"], int(chosen_fee_coin["vout"])))
+                        try:
+                            txid = rpc(a.node, "sendrawtransaction", [signed_hex])
+                            if not isinstance(txid, str) or not re.fullmatch(r"[0-9a-f]{64}", txid.lower()):
+                                raise RuntimeError("invalid txid returned by sendrawtransaction: %r" % (txid,))
+                        except Exception as e:  # noqa: BLE001
+                            print("  consolidate interactive %s: broadcast failed; stopping further interactive txs: %s" % (disp, str(e)[:160]))
+                            failed = True
+                            abort_addr = True
+                            break
+                        txids.append(txid)
+                        in_count += len(coins)
+                        out_count += batch_out_n
+                    if txids:
+                        print("  consolidate interactive %s: %d->%d UTXOs in %d tx(s) (fee in %s): %s" % (
+                            disp, in_count, out_count, len(txids), fee_used_name, ",".join(txids)))
+
+        # ---- Phase 2: volume-taker RPC wallet consolidation
+        if not wallet_spenders:
+            wallet_tip = None
+            wallet_utxos = None
+            for _ in range(3):
+                tip_before = str(rpc(a.node, "getbestblockhash", [])).lower()
+                locked_ops = {(x["txid"], int(x["vout"])) for x in (rpc(a.node, "listlockunspent", [], a.wallet) or [])}
+                snap_utxos = [
+                    u for u in rpc(a.node, "listunspent", [1, 9999999], a.wallet)
+                    if u.get("spendable", True) and u.get("safe", True)
+                    and (u["txid"], int(u["vout"])) not in locked_ops
+                    and isinstance(u.get("asset"), str) and re.fullmatch(r"[0-9a-f]{64}", u["asset"].lower())
+                ]
+                tip_after = str(rpc(a.node, "getbestblockhash", [])).lower()
+                if tip_before == tip_after:
+                    wallet_tip = tip_before
+                    wallet_utxos = snap_utxos
+                    break
+            if wallet_tip is None:
+                die("consolidate-taker: chain tip changed repeatedly during wallet snapshot; refusing inconsistent state")
+
+            wallet_by_asset = {}
+            for u in wallet_utxos:
+                aid = str(u["asset"]).lower()
+                wallet_by_asset.setdefault(aid, []).append(u)
+            wallet_reserve = {
+                spec["id"]: int(round(a.bridged_reserve_units * (10 ** spec["prec"])))
+                for spec in BRIDGED_ASSETS.values()
+            }
+            wallet_keep = {aid: 2 for aid in wallet_by_asset if aid not in bridged_ids}
+            wallet_plan, wallet_kept_ops = _consolidate_plan_with_kept(
+                wallet_by_asset,
+                max_total_utxos=a.max_total_utxos,
+                max_asset_utxos=a.max_asset_utxos,
+                target_outputs_by_asset=target_outputs,
+                default_target_outputs=a.core_outputs,
+                max_inputs_per_tx=a.max_inputs_per_tx,
+                min_utxo_atoms=a.min_utxo_atoms,
+                keep_confirmed_by_asset=wallet_keep,
+                keep_reserve_atoms_by_asset=wallet_reserve,
+            )
+            wallet_max = max((len(v) for v in wallet_by_asset.values()), default=0)
+            if not wallet_plan:
+                if len(wallet_utxos) > a.max_total_utxos:
+                    w_dust = sum(1 for u in wallet_utxos if int(round(float(u["amount"]) * NODE_ATOMS)) < a.min_utxo_atoms)
+                    print("  WARNING consolidate wallet %s: %d confirmed UTXOs (> max_total=%d, dust=%d, assets=%d) with no consolidatable batches" % (
+                        a.wallet, len(wallet_utxos), a.max_total_utxos, w_dust, len(wallet_by_asset)))
+                else:
+                    print("  consolidate wallet %s: %d confirmed UTXOs (max_asset=%d) ok" % (a.wallet, len(wallet_utxos), wallet_max))
+            elif a.dry_run:
+                summary_parts = [
+                    "%s:%d->%d(%dtx)" % (
+                        id2ticker.get(aid, id2label.get(aid, aid[:8])),
+                        sum(len(b) for b, _ in bs),
+                        sum(o for _, o in bs),
+                        len(bs),
+                    )
+                    for aid, bs in sorted(wallet_plan.items())
+                ]
+                print("  consolidate wallet %s: would consolidate (%d confirmed, max_asset=%d): %s" % (
+                    a.wallet, len(wallet_utxos), wallet_max, ", ".join(summary_parts)))
+            else:
+                ordered_w_aids = sorted(wallet_plan.keys(), key=lambda x: (0 if x in bridged_ids else 1, id2ticker.get(x, x)))
+                used_wallet_ops = set()
+                abort_wallet = False
+                for aid in ordered_w_aids:
+                    if abort_wallet:
+                        break
+                    disp = id2ticker.get(aid, id2label.get(aid, aid[:8]))
+                    self_fee = _resolve_non_bridged_fee_rate(aid, rates, id2label, label2id, bridged_ids)
+                    txids = []
+                    in_count = 0
+                    out_count = 0
+                    fee_used_name = self_fee[1] if self_fee else "external"
+                    for batch_utxos, out_n in wallet_plan[aid]:
+                        if abort_wallet:
+                            break
+                        coins = [u for u in batch_utxos if (u["txid"], int(u["vout"])) not in used_wallet_ops]
+                        if len(coins) < 2 or len(coins) <= out_n:
+                            continue
+                        total_atoms = sum(int(round(float(u["amount"]) * NODE_ATOMS)) for u in coins)
+                        signed_hex = None
+                        chosen_fee_coin = None
+                        batch_out_n = out_n
+                        last_err = None
+                        if self_fee is not None:
+                            _, fee_disp, rate_val = self_fee
+                            fee_used_name = fee_disp
+                            est_fee = _estimate_explicit_fee_atoms(len(coins), out_n, rate_val, min_relay_fee, multiplier=3.0)
+                            if total_atoms < est_fee + min_output_atoms:
+                                print("  consolidate wallet %s (%s): skipped small batch (%d atoms)" % (a.wallet, disp, total_atoms))
+                                continue
+                            # subtractFeeFromOutputs=[0] deducts the entire fee from splits[0]
+                            # (~total_atoms // n), so cap n so splits[0] - est_fee >= min_output_atoms.
+                            max_out = max(1, min(out_n, total_atoms // (est_fee + min_output_atoms)))
+                            splits = _split_atoms_even(total_atoms, max_out, min_output_atoms)
+                            if not splits or len(coins) <= len(splits):
+                                continue
+                            batch_out_n = len(splits)
+                            try:
+                                dest_addrs = [rpc(a.node, "getnewaddress", ["", "bech32"], a.wallet) for _ in splits]
+                                inputs = [{"txid": u["txid"], "vout": int(u["vout"])} for u in coins]
+                                outputs = [{addr: float("%.8f" % (amt / NODE_ATOMS)), "asset": aid} for addr, amt in zip(dest_addrs, splits)]
+                                raw = rpc(a.node, "createrawtransaction", [inputs, outputs])
+                                # When subtractFeeFromOutputs is set, Elements determines the fee
+                                # asset from that output and forbids passing options.fee_asset.
+                                funded = rpc(a.node, "fundrawtransaction", [raw, {"lockUnspents": False, "add_inputs": False, "subtractFeeFromOutputs": [0]}], a.wallet)
+                                s_tx = rpc(a.node, "signrawtransactionwithwallet", [funded["hex"]], a.wallet)
+                                if not s_tx.get("complete"):
+                                    raise RuntimeError("signrawtransactionwithwallet incomplete: %s" % s_tx.get("errors"))
+                                signed_hex = s_tx["hex"]
+                            except Exception as e:  # noqa: BLE001
+                                last_err = str(e)
+                        else:
+                            # Bridged or non-fee asset: NEVER pay fee in USDC.e/EURC.e! Prefer
+                            # non-preserved confirmed non-bridged fee coins first, falling back to
+                            # preserved non-bridged coins if unprotected candidates fail funding.
+                            splits = _split_atoms_even(total_atoms, out_n, min_output_atoms)
+                            if not splits or len(coins) <= len(splits):
+                                continue
+                            batch_out_n = len(splits)
+                            dest_addrs = None
+                            try:
+                                dest_addrs = [rpc(a.node, "getnewaddress", ["", "bech32"], a.wallet) for _ in splits]
+                            except Exception as e:  # noqa: BLE001
+                                last_err = str(e)
+                            if dest_addrs:
+                                outputs = [{addr: float("%.8f" % (amt / NODE_ATOMS)), "asset": aid} for addr, amt in zip(dest_addrs, splits)]
+                                attempted_fc = set()
+                                found_any_cand = False
+                                for excl_ops in (used_wallet_ops | wallet_kept_ops, used_wallet_ops):
+                                    fee_cands = _fee_candidates_from_utxos(a.node, wallet_utxos, excl_ops, bridged_ids | {aid})
+                                    if fee_cands:
+                                        found_any_cand = True
+                                    for f_key, f_disp, _, f_coins in fee_cands:
+                                        tried = [0]
+                                        if len(f_coins) > 1:
+                                            lg = max(range(len(f_coins)), key=lambda i: float(f_coins[i]["amount"]))
+                                            if lg != 0:
+                                                tried.append(lg)
+                                        for pick_i in tried:
+                                            fc = f_coins[pick_i]
+                                            fc_key = (fc["txid"], int(fc["vout"]))
+                                            if fc_key in attempted_fc:
+                                                continue
+                                            attempted_fc.add(fc_key)
+                                            inputs = [{"txid": u["txid"], "vout": int(u["vout"])} for u in coins] + [
+                                                {"txid": fc["txid"], "vout": int(fc["vout"])}
+                                            ]
+                                            try:
+                                                raw = rpc(a.node, "createrawtransaction", [inputs, outputs])
+                                                funded = rpc(a.node, "fundrawtransaction", [raw, {"fee_asset": f_key, "lockUnspents": False, "add_inputs": False}], a.wallet)
+                                                s_tx = rpc(a.node, "signrawtransactionwithwallet", [funded["hex"]], a.wallet)
+                                                if not s_tx.get("complete"):
+                                                    raise RuntimeError("signrawtransactionwithwallet incomplete: %s" % s_tx.get("errors"))
+                                                signed_hex = s_tx["hex"]
+                                                chosen_fee_coin = fc
+                                                fee_used_name = f_disp
+                                                break
+                                            except Exception as e:  # noqa: BLE001
+                                                last_err = str(e)
+                                        if signed_hex:
+                                            break
+                                    if signed_hex:
+                                        break
+                                if not signed_hex and not found_any_cand:
+                                    last_err = "no unused confirmed non-bridged fee UTXO in %s" % a.wallet
+                        if not signed_hex:
+                            print("  consolidate wallet %s (%s): build failed: %s" % (a.wallet, disp, str(last_err)[:160]))
+                            failed = True
+                            continue
+                        try:
+                            hdr_now = rpc(a.node, "getblockheader", [wallet_tip])
+                            if int(hdr_now.get("confirmations", -1)) < 1:
+                                raise RuntimeError("block %s orphaned mid-run" % wallet_tip[:12])
+                        except Exception as e:  # noqa: BLE001
+                            print("  consolidate wallet %s (%s): chain recheck failed; stopping: %s" % (a.wallet, disp, str(e)[:160]))
+                            failed = True
+                            abort_wallet = True
+                            break
+                        for u in coins:
+                            used_wallet_ops.add((u["txid"], int(u["vout"])))
+                        if chosen_fee_coin is not None:
+                            used_wallet_ops.add((chosen_fee_coin["txid"], int(chosen_fee_coin["vout"])))
+                        try:
+                            txid = rpc(a.node, "sendrawtransaction", [signed_hex])
+                            if not isinstance(txid, str) or not re.fullmatch(r"[0-9a-f]{64}", txid.lower()):
+                                raise RuntimeError("invalid txid returned by sendrawtransaction: %r" % (txid,))
+                        except Exception as e:  # noqa: BLE001
+                            print("  consolidate wallet %s (%s): broadcast failed; stopping further wallet txs: %s" % (a.wallet, disp, str(e)[:160]))
+                            failed = True
+                            abort_wallet = True
+                            break
+                        txids.append(txid)
+                        in_count += len(coins)
+                        out_count += batch_out_n
+                    if txids:
+                        print("  consolidate wallet %s %s: %d->%d UTXOs in %d tx(s) (fee in %s): %s" % (
+                            a.wallet, disp, in_count, out_count, len(txids), fee_used_name, ",".join(txids)))
+
+        if failed:
+            sys.exit(1)
+    finally:
+        if lock_fh is not None:
+            lock_fh.close()
+
+
 def cmd_recycle_bridged(a):
     """Closed-loop recycle of existing backed bridged assets (USDC.e, EURC.e) from the
     volume-taker RPC wallet (which receives them on covenant sells) back to the interactive
@@ -1809,24 +2751,7 @@ def cmd_recycle_bridged(a):
 
     # Validate assets file strictly BEFORE any RPC or locking: reject duplicate ticker definitions,
     # bad precision, wrong canonical asset IDs, or non-bridged aliases.
-    asset_rows = assets_of(a.assets)
-    assets = {}
-    for row in asset_rows:
-        if row["t"] in assets:
-            die("recycle-bridged: duplicate ticker %s in %s" % (row["t"], a.assets))
-        assets[row["t"]] = {"t": row["t"], "feed": row["feed"], "id": str(row["id"]).lower(), "prec": int(row["prec"])}
-    missing_bridged = [k for k in sorted(allowed_bridged) if k not in assets]
-    if missing_bridged:
-        die("recycle-bridged: assets file %s is missing bridged asset definitions: %s" % (a.assets, ", ".join(missing_bridged)))
-    for k, spec in sorted(BRIDGED_ASSETS.items()):
-        row = assets[k]
-        if row["id"] != spec["id"] or row["prec"] != spec["prec"]:
-            die("recycle-bridged: %s in %s does not match canonical bridged asset (%s prec %d)" % (
-                k, a.assets, spec["id"], spec["prec"]))
-    bridged_ids = {spec["id"] for spec in BRIDGED_ASSETS.values()}
-    for row in assets.values():
-        if row["t"] not in allowed_bridged and row["id"] in bridged_ids:
-            die("recycle-bridged: non-bridged asset %s in %s aliases a bridged asset ID" % (row["t"], a.assets))
+    assets, bridged_ids = _load_and_validate_assets(a.assets, "recycle-bridged")
 
     if not a.lock_file:
         die("recycle-bridged: --lock-file must be non-empty")
@@ -2104,13 +3029,23 @@ def main():
     c.add_argument("--min-split-units", type=float, default=0.35); c.add_argument("--lock-file", default="/var/lib/volume-takers/state/wallet.lock")
     c.add_argument("--lock-wait-seconds", type=float, default=15.0)
     c.add_argument("--dry-run", action="store_true")
+    c = sp.add_parser("consolidate-taker"); c.add_argument("--node", default="dexnode"); c.add_argument("--wallet", default="volume-taker")
+    c.add_argument("--address", required=True); c.add_argument("--assets", required=True); c.add_argument("--targets", required=True)
+    c.add_argument("--key-file", default="/etc/volume-takers/volume-taker.key")
+    c.add_argument("--lock-file", default="/var/lib/volume-takers/state/wallet.lock")
+    c.add_argument("--lock-wait-seconds", type=float, default=15.0)
+    c.add_argument("--max-total-utxos", type=int, default=160); c.add_argument("--max-asset-utxos", type=int, default=30)
+    c.add_argument("--core-outputs", type=int, default=8); c.add_argument("--bridged-outputs", type=int, default=4)
+    c.add_argument("--max-inputs-per-tx", type=int, default=100); c.add_argument("--min-utxo-atoms", type=int, default=546)
+    c.add_argument("--bridged-reserve-units", type=float, default=0.8)
+    c.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     for k in ("awaiting", "partial"):
         if hasattr(a, k):
             setattr(a, k, set(x for x in getattr(a, k).split(",") if x))
     {"budget": cmd_budget, "arca-float": cmd_arca_float, "bark-refill": cmd_bark_refill, "wallets": cmd_wallets, "mint": cmd_mint, "floors": cmd_floors, "plan-targets": cmd_plan_targets, "accounts": cmd_accounts, "plan-sc": cmd_plan_sc, "plan-covseed": cmd_plan_covseed,
      "leafcfg": cmd_leafcfg, "plan-leaf": cmd_plan_leaf, "quotes": cmd_quotes, "fund": cmd_fund, "waitconf": cmd_waitconf, "oceancheck": cmd_oceancheck,
-     "books": cmd_books, "recycle-bridged": cmd_recycle_bridged}[a.cmd](a)
+     "books": cmd_books, "recycle-bridged": cmd_recycle_bridged, "consolidate-taker": cmd_consolidate_taker}[a.cmd](a)
 
 
 if __name__ == "__main__":
