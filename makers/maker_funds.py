@@ -611,6 +611,9 @@ def cmd_fund(a):
                 # what the maker holds in leaves (read by the script), and what waits on the chain
                 # at its address to be boarded
                 held = int(dest.get("held", {}).get(t, 0)) + onchain_at(dest["node"], dest["address"], x["id"]) + flying(dest["address"], x["id"])
+            elif dest["kind"] == "address":
+                # a standalone on-chain address (e.g., interactive volume-taker key)
+                held = onchain_at(dest["node"], dest["address"], x["id"]) + flying(dest["address"], x["id"])
             else:
                 b = rpc(dest["node"], "getbalances", [], dest["name"])["mine"]
                 key = id2label.get(x["id"], x["id"])
@@ -1125,7 +1128,15 @@ _SCANS = {}
 def onchain_at(node, address, aid, newer_than=None):
     # one scan of the chain's unspent outputs per address a run: a scan reads the whole set
     if (node, address) not in _SCANS:
-        _SCANS[(node, address)] = rpc(node, "scantxoutset", ["start", ["addr(%s)" % address]], timeout=300)
+        for attempt in range(12):
+            try:
+                _SCANS[(node, address)] = rpc(node, "scantxoutset", ["start", ["addr(%s)" % address]], timeout=300)
+                break
+            except RuntimeError as e:
+                if "Scan already in progress" in str(e) and attempt < 11:
+                    time.sleep(5)
+                    continue
+                raise
     r = _SCANS[(node, address)]
     tip = r.get("height", 0)
     return sum(int(round(float(u["amount"]) * NODE_ATOMS)) for u in r.get("unspents", [])

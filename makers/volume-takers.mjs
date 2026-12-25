@@ -52,7 +52,8 @@ const LIMIT = cfg.rail_concurrency || { tree: 4, pln: 8, onchain: 2 }
 const SIZE = cfg.size_usd || { min: 50, max: 25000 }
 const RAMP = { steps: [0.1, 0.5, 1], step_minutes: 120, clean_minutes: 30, max_cpu_pressure: 25, max_load_share: 0.75, min_success: 0.98, max_tree_p95_ms: 30000,
   max_probe_worse_ms: 1000, probe_seconds: 300, ...(cfg.ramp || {}) }
-const meanSize = (SIZE.max - SIZE.min) / Math.log(SIZE.max / SIZE.min)   // log-uniform mean
+const meanSizeOf = (s) => (s.max - s.min) / Math.log(s.max / s.min)   // log-uniform mean
+const meanSize = meanSizeOf(SIZE)
 
 // ---- the price feed
 let feed = {}, lastMid = {}
@@ -84,6 +85,8 @@ function crosserTake (pair, side, baseAtoms, families) {
     const args = ['-take', `${base}/${quote}`, '-take-side', side, '-take-amount', String(baseAtoms), '-take-families', families,
       '-relays', c.relays.join(','), '-state-dir', c.state_dir, ...(c.args || [])]
     if (c.avoid?.length) args.push('-take-avoid', c.avoid.join(','))
+    const sf = pair.spend_fee && typeof pair.spend_fee === 'object' ? pair.spend_fee[side] : pair.spend_fee
+    if (sf != null) { const i = args.indexOf('-spend-fee'); if (i >= 0 && i + 1 < args.length) args[i + 1] = String(sf); else args.push('-spend-fee', String(sf)) }
     let out = ''
     const p = spawn(c.bin, args, { stdio: ['ignore', 'pipe', 'pipe'] })
     p.stdout.on('data', (d) => { out += d }); p.stderr.on('data', () => {})
@@ -149,7 +152,7 @@ async function trade (pair, rail, side, usd) {
     } finally { pick.w.busy = false }
   }
   const atoms = Math.max(1, Math.round(usd / pb * 10 ** b.precision))
-  return crosserTake(pair, side, atoms, rail === 'pln' ? 'pureln' : 'covenant,samechain')
+  return crosserTake(pair, side, atoms, rail === 'pln' ? 'pureln' : ((pair.onchain_families && typeof pair.onchain_families === 'object' ? pair.onchain_families[side] : pair.onchain_families) || 'covenant,samechain'))
 }
 
 // ---- the schedule
@@ -165,7 +168,7 @@ function pickSide (pair) {
   const lean = was ? Math.sign(m - was) * 0.15 : 0
   return Math.random() < 0.5 + lean ? 'buy' : 'sell'
 }
-const pickUsd = () => Math.exp(Math.log(SIZE.min) + Math.random() * Math.log(SIZE.max / SIZE.min))
+const pickUsd = (pair) => { const s = pair?.size_usd || SIZE; return Math.exp(Math.log(s.min) + Math.random() * Math.log(s.max / s.min)) }
 
 let step = 0, stepStarted = now(), cleanSince = now(), holdReason = null, probeBase = null
 const probes = []
@@ -176,7 +179,7 @@ function launch (pair) {
   // them: each rail keeps the pace the mix gives it)
   if (rail === 'tree' && chainWait) { pausedSkipped++; return }
   if (inFlight[rail] >= (LIMIT[rail] || 1)) { busySkipped[rail]++; return }
-  const side = pickSide(pair), usd = pickUsd()
+  const side = pickSide(pair), usd = pickUsd(pair)
   inFlight[rail]++
   const t0 = now()
   trade(pair, rail, side, usd).then(
@@ -318,7 +321,7 @@ while (!stopping) {
   const share = RAMP.steps[step]
   for (const pair of PAIRS) {
     const target = (pair.usd_per_day ?? cfg.usd_per_day_per_pair) * share
-    const lambda = target / meanSize / 86400   // trades a second
+    const lambda = target / meanSizeOf(pair.size_usd || SIZE) / 86400   // trades a second
     if (Math.random() < lambda * TICK / 1000) launch(pair)
   }
   await sleep(TICK)
