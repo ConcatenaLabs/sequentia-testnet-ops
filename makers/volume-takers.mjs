@@ -85,6 +85,8 @@ function crosserTake (pair, side, baseAtoms, families) {
     const args = ['-take', `${base}/${quote}`, '-take-side', side, '-take-amount', String(baseAtoms), '-take-families', families,
       '-relays', c.relays.join(','), '-state-dir', c.state_dir, ...(c.args || [])]
     if (c.avoid?.length) args.push('-take-avoid', c.avoid.join(','))
+    const sf = pair.spend_fee && typeof pair.spend_fee === 'object' ? pair.spend_fee[side] : pair.spend_fee
+    if (sf != null) { const i = args.indexOf('-spend-fee'); if (i >= 0 && i + 1 < args.length) args[i + 1] = String(sf); else args.push('-spend-fee', String(sf)) }
     let out = ''
     const p = spawn(c.bin, args, { stdio: ['ignore', 'pipe', 'pipe'] })
     p.stdout.on('data', (d) => { out += d }); p.stderr.on('data', () => {})
