@@ -122,6 +122,20 @@ for p in sorted(glob.glob(sys.argv[1] + "/target-*.json")):
                 + (["--max-sats-day", str(d["max_sats_day"])] if "max_sats_day" in d else [])))' "$W" \
   | while read -r line; do eval "tool bark-refill $line" 2>&1 | while read -r l; do log "bitcoin ark: $l"; done; done
 
+# 3a'''. closed-loop recycle of existing backed bridged assets (USDC.e, EURC.e) from volume-taker
+#        (which receives them on covenant sells) back to its interactive address (which spends them
+#        on same-chain buys). Never mints and never touches treasury2026 or maker-bridged.
+vt_addr=$(python3 -I -c 'import json,sys; print((json.load(open(sys.argv[1])).get("consumers",{}).get("volume-taker-interactive") or {}).get("address",""))' "$TARGETS" 2>/dev/null || true)
+if [ -n "$vt_addr" ]; then
+  vt_lock=${HEALTH_VT_LOCK:-/var/lib/volume-takers/state/wallet.lock}
+  if [ -d "$(dirname "$vt_lock")" ]; then
+    tool recycle-bridged --node dexnode --wallet volume-taker --address "$vt_addr" --targets "$TARGETS" --assets "$STATE/assets-leaf.txt" --lock-file "$vt_lock" 2>&1 \
+      | grep -vE 'enough$' | while read -r l; do log "bridged-recycle: $l"; done
+  else
+    log "bridged-recycle: skipped ($(dirname "$vt_lock") not yet provisioned)"
+  fi
+fi
+
 # 3b. the interactive fleet's accounts
 if [ -s "$STATE/sc-accounts.json" ] && [ -x "$OCTL" ]; then
   tool plan-sc --accounts "$STATE/sc-accounts.json" --assets "$STATE/assets-sc.txt" --usd "$SC_USD" --out "$W/sc-plan.json" >/dev/null 2>&1 \

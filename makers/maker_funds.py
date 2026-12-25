@@ -287,6 +287,11 @@ def mint_into_treasury(ticker, aid, units, wait_minutes=20, once=None):
     spend it. Returns the two txids. Refuses tSEQ and the bridged assets."""
     if not mintable(ticker):
         die("%s is never minted here (only %s are)" % (ticker, ", ".join(sorted(MINTABLE))))
+    if not isinstance(aid, str) or not re.fullmatch(r"[0-9a-f]{64}", aid.lower()):
+        die("refusing to mint non-hex asset identifier %r (passed as %s)" % (aid, ticker))
+    bridged_hex = {spec["id"] for spec in BRIDGED_ASSETS.values()}
+    if aid.lower() in bridged_hex:
+        die("refusing to mint canonical bridged asset ID %s (passed as %s)" % (aid, ticker))
     units = float("%.8f" % units)
     if units <= 0:
         die("a mint of %s %s" % (units, ticker))
@@ -297,6 +302,9 @@ def mint_into_treasury(ticker, aid, units, wait_minutes=20, once=None):
     recs = [i for i in rpc(MINT_NODE, "listissuances", [aid], MINT_WALLET) if not i.get("isreissuance")]
     if not recs:
         die("%s holds no issuance record of %s" % (MINT_WALLET, ticker))
+    resolved = recs[0].get("asset")
+    if not isinstance(resolved, str) or not re.fullmatch(r"[0-9a-f]{64}", resolved.lower()) or resolved.lower() != aid.lower() or resolved.lower() in bridged_hex:
+        die("refusing to mint issuance with unexpected resolved asset %r (expected %s)" % (resolved, aid))
     token = recs[0]["token"]
     if trusted(MINT_NODE, MINT_WALLET, token) <= 0:
         die("%s holds no confirmed reissuance token of %s (%s...): move it there once (treasury_mint.sh)" % (MINT_WALLET, ticker, token[:12]))
@@ -1130,7 +1138,20 @@ def onchain_at(node, address, aid, newer_than=None):
     if (node, address) not in _SCANS:
         for attempt in range(12):
             try:
-                _SCANS[(node, address)] = rpc(node, "scantxoutset", ["start", ["addr(%s)" % address]], timeout=300)
+                res = rpc(node, "scantxoutset", ["start", ["addr(%s)" % address]], timeout=300)
+                if not isinstance(res, dict) or res.get("success") is not True or not isinstance(res.get("unspents"), list):
+                    raise RuntimeError("scantxoutset incomplete or aborted for %s" % address)
+                import math
+                for u in res["unspents"]:
+                    if not isinstance(u, dict):
+                        raise RuntimeError("scantxoutset returned non-object unspent entry for %s" % address)
+                    u_asset = u.get("asset")
+                    u_amt = u.get("amount")
+                    if not isinstance(u_asset, str) or not re.fullmatch(r"[0-9a-f]{64}", u_asset.lower()):
+                        raise RuntimeError("scantxoutset returned unspent with malformed asset %r for %s" % (u_asset, address))
+                    if isinstance(u_amt, bool) or not isinstance(u_amt, (int, float)) or not math.isfinite(u_amt) or u_amt < 0:
+                        raise RuntimeError("scantxoutset returned unspent with malformed amount %r for %s" % (u_amt, address))
+                _SCANS[(node, address)] = res
                 break
             except RuntimeError as e:
                 if "Scan already in progress" in str(e) and attempt < 11:
@@ -1140,7 +1161,7 @@ def onchain_at(node, address, aid, newer_than=None):
     r = _SCANS[(node, address)]
     tip = r.get("height", 0)
     return sum(int(round(float(u["amount"]) * NODE_ATOMS)) for u in r.get("unspents", [])
-               if u.get("asset") == aid and (newer_than is None or tip - u.get("height", 0) < newer_than))
+               if str(u.get("asset", "")).lower() == str(aid).lower() and (newer_than is None or tip - u.get("height", 0) < newer_than))
 
 
 def cmd_leafcfg(a):
@@ -1370,6 +1391,655 @@ def cmd_books(a):
         die("%d pairs short" % short)
 
 
+def recycle_bridged_plan(held_addr_atoms, wallet_confirmed_atoms, target_atoms, floor_atoms, reserve_atoms, splits=4, min_split_atoms=200000):
+    """Compute how many atoms to recycle from the taker RPC wallet to its interactive address,
+    and split them into independent outputs so consecutive lifts do not exhaust mempool chains.
+    Returns a list of per-output atom amounts (empty when no recycle is needed, surplus is below
+    the dust floor min_split_atoms, or reserve would be breached)."""
+    for name, val in (
+        ("held_addr_atoms", held_addr_atoms),
+        ("wallet_confirmed_atoms", wallet_confirmed_atoms),
+        ("target_atoms", target_atoms),
+        ("floor_atoms", floor_atoms),
+        ("reserve_atoms", reserve_atoms),
+    ):
+        if not isinstance(val, int) or val < 0:
+            raise ValueError("%s must be a non-negative integer, got %r" % (name, val))
+    if not isinstance(splits, int) or splits < 1:
+        raise ValueError("splits must be an integer >= 1, got %r" % (splits,))
+    if not isinstance(min_split_atoms, int) or min_split_atoms < 1:
+        raise ValueError("min_split_atoms must be an integer >= 1, got %r" % (min_split_atoms,))
+    if floor_atoms > target_atoms:
+        raise ValueError("floor_atoms (%d) exceeds target_atoms (%d)" % (floor_atoms, target_atoms))
+    if held_addr_atoms >= floor_atoms:
+        return []
+    need = target_atoms - held_addr_atoms
+    surplus = wallet_confirmed_atoms - reserve_atoms
+    move = min(need, surplus)
+    if move < min_split_atoms:
+        return []
+    n = max(1, min(splits, move // min_split_atoms))
+    if n <= 1:
+        return [move]
+    per = move // n
+    rem = move - per * n
+    return [per + (1 if i < rem else 0) for i in range(n)]
+
+
+def _is_not_in_mempool_err(err):
+    s = str(err).lower()
+    return "transaction not in mempool" in s or "not in mempool" in s
+
+
+def _partition_disjoint_bundles(surplus_utxos, move_atoms, splits, min_split_atoms):
+    """Partition confirmed `surplus_utxos` into up to `splits` disjoint confirmed input bundles
+    totaling at most `move_atoms`, each bundle covering at least `min_split_atoms` of its own
+    confirmed inputs (so every broadcast tx is 100% independent with zero ancestor chaining and
+    never spends unconfirmed change). Returns [(utxo_list, send_atoms), ...]."""
+    if move_atoms < min_split_atoms or not surplus_utxos:
+        return []
+    # Sort smallest first so small covenant receipts pack neatly into independent bundles.
+    pool = sorted(
+        [(int(round(float(u["amount"]) * NODE_ATOMS)), u) for u in surplus_utxos],
+        key=lambda x: x[0],
+    )
+    n_target = max(1, min(int(splits), move_atoms // max(1, int(min_split_atoms))))
+    per_goal = max(min_split_atoms, move_atoms // n_target)
+    bundles = []
+    remaining = move_atoms
+    idx = 0
+    while idx < len(pool) and remaining >= min_split_atoms and len(bundles) < n_target:
+        goal = remaining if len(bundles) == n_target - 1 else min(per_goal, remaining)
+        cur_utxos = []
+        cur_sum = 0
+        while idx < len(pool) and cur_sum < goal:
+            amt, u = pool[idx]
+            cur_utxos.append(u)
+            cur_sum += amt
+            idx += 1
+        if cur_sum < min_split_atoms:
+            # Remaining coins cannot reach min_split_atoms on their own; fold into last bundle if helpful.
+            break
+        send_amt = min(remaining, cur_sum)
+        bundles.append((cur_utxos, send_amt))
+        remaining -= send_amt
+    return bundles
+
+
+def _select_confirmed_reserve_utxos(utxos, reserve_atoms):
+    """Select a subset of confirmed spendable UTXOs covering `reserve_atoms` with minimal excess
+    so they are excluded from surplus bundles, preserving a true confirmed reserve for covfill
+    while leaving maximum confirmed surplus free.
+    Returns (reserve_utxos, surplus_utxos, remaining_confirmed_atoms)."""
+    entries = [(int(round(float(u["amount"]) * NODE_ATOMS)), u) for u in utxos]
+    total_atoms = sum(amt for amt, _ in entries)
+    if reserve_atoms <= 0:
+        return [], list(utxos), total_atoms
+    if total_atoms < reserve_atoms:
+        return [], [], 0
+    # Candidate A: smallest single coin >= reserve_atoms (locks 1 coin, minimal overshoot).
+    singles = [(amt, [u]) for amt, u in entries if amt >= reserve_atoms]
+    best = min(singles, key=lambda x: x[0]) if singles else None
+
+    # Candidate B: iterative minimum-excess subset search over coins < reserve_atoms (zero
+    # recursion so even thousands of small UTXOs never hit RecursionError, with bounded nodes).
+    smalls = sorted([(amt, u) for amt, u in entries if amt < reserve_atoms], key=lambda x: x[0], reverse=True)
+    if sum(amt for amt, _ in smalls) >= reserve_atoms:
+        # Also seed best with a fast greedy-smallest trimmed subset so even large N has a tight bound.
+        g_atoms, g_pairs = 0, []
+        for amt, u in reversed(smalls):
+            g_atoms += amt
+            g_pairs.append((amt, u))
+            if g_atoms >= reserve_atoms:
+                break
+        if g_atoms >= reserve_atoms:
+            g_trimmed = []
+            for amt, u in g_pairs:
+                if g_atoms - amt >= reserve_atoms:
+                    g_atoms -= amt
+                else:
+                    g_trimmed.append(u)
+            if best is None or g_atoms < best[0] or (g_atoms == best[0] and len(g_trimmed) < len(best[1])):
+                best = (g_atoms, g_trimmed)
+        n = len(smalls)
+        suffix = [0] * (n + 1)
+        for i in range(n - 1, -1, -1):
+            suffix[i] = suffix[i + 1] + smalls[i][0]
+        best_amt = best[0] if best else total_atoms + 1
+        best_pick = best[1] if best else None
+        stack = [(0, 0, ())]
+        steps = 0
+        while stack and steps < 50000:
+            idx, acc, picked = stack.pop()
+            steps += 1
+            if acc >= reserve_atoms:
+                if acc < best_amt or (acc == best_amt and (best_pick is None or len(picked) < len(best_pick))):
+                    best_amt = acc
+                    best_pick = [smalls[k][1] for k in picked]
+                    if best_amt == reserve_atoms:
+                        break
+                continue
+            if idx >= n or acc + suffix[idx] < reserve_atoms or acc >= best_amt:
+                continue
+            stack.append((idx + 1, acc, picked))
+            amt = smalls[idx][0]
+            stack.append((idx + 1, acc + amt, picked + (idx,)))
+        if best_pick is not None:
+            best = (best_amt, best_pick)
+
+    if not best:
+        return [], [], 0
+    locked_atoms, locked_list = best
+    reserved_keys = {(u["txid"], u["vout"]) for u in locked_list}
+    surplus_list = [u for u in utxos if (u["txid"], u["vout"]) not in reserved_keys]
+    locked = [{"txid": u["txid"], "vout": u["vout"]} for u in locked_list]
+    return locked, surplus_list, total_atoms - locked_atoms
+
+
+def _pending_mempool_sends_to(node, wallet, address, allowed_aids, since_block=None):
+    """Unconfirmed (and post-`since_block` confirmed) sends from `wallet` to `address` strictly
+    scoped to `allowed_aids`. Passing `since_block` equal to `scantxoutset`'s `bestblock`
+    guarantees zero gap and zero double-counting across block boundaries: any send confirmed
+    after `since_block` appears here with confirmations >= 1 (and was absent from scantxoutset),
+    while any send confirmed at or before `since_block` is absent from listsinceblock.
+    Fails closed (raises) on any RPC error OR if any non-abandoned 0-conf send of a requested
+    asset is absent from mempool."""
+    base_block = since_block or rpc(node, "getbestblockhash", [])
+    res = rpc(node, "listsinceblock", [base_block], wallet)
+    if not isinstance(res, dict) or not isinstance(res.get("transactions"), list):
+        raise RuntimeError("listsinceblock returned malformed response for %s" % wallet)
+    txs = res["transactions"]
+    mempool_cache = {}
+    in_flight = {}
+    import math
+    valid_categories = {"send", "receive", "generate", "immature", "orphan"}
+    for tx in txs:
+        if not isinstance(tx, dict):
+            raise RuntimeError("listsinceblock returned non-object transaction entry for %s" % wallet)
+        cat = tx.get("category")
+        if not isinstance(cat, str) or cat not in valid_categories:
+            raise RuntimeError("listsinceblock returned unrecognized category %r in %s" % (cat, wallet))
+        if cat != "send":
+            continue
+        confs = tx.get("confirmations", 0)
+        if isinstance(confs, bool) or not isinstance(confs, int):
+            raise RuntimeError("listsinceblock returned malformed confirmations %r in %s" % (confs, wallet))
+        ab = tx.get("abandoned", False)
+        if not isinstance(ab, bool):
+            raise RuntimeError("listsinceblock returned non-boolean abandoned flag %r in %s" % (ab, wallet))
+        if confs < 0 or ab:
+            continue
+        tx_addr = tx.get("address")
+        if not isinstance(tx_addr, str) or not tx_addr.strip() or tx_addr != tx_addr.strip():
+            raise RuntimeError("listsinceblock returned active send with malformed address %r in %s" % (tx_addr, wallet))
+        if tx_addr != address:
+            continue
+        raw_asset = tx.get("asset")
+        if not isinstance(raw_asset, str) or not re.fullmatch(r"[0-9a-f]{64}", raw_asset.lower()):
+            raise RuntimeError("listsinceblock returned active send to %s with malformed asset %r" % (address, raw_asset))
+        aid = raw_asset.lower()
+        if aid not in allowed_aids:
+            continue
+        txid = tx.get("txid")
+        if not isinstance(txid, str) or not re.fullmatch(r"[0-9a-f]{64}", txid.lower()):
+            raise RuntimeError("listsinceblock returned pending send of %s with malformed txid %r in %s" % (aid[:12], txid, wallet))
+        raw_amt = tx.get("amount")
+        if isinstance(raw_amt, bool) or not isinstance(raw_amt, (int, float)) or not math.isfinite(raw_amt) or raw_amt >= 0:
+            raise RuntimeError("listsinceblock returned pending send %s with non-negative or malformed amount %r" % (txid[:12], raw_amt))
+        if confs == 0:
+            if txid not in mempool_cache:
+                try:
+                    rpc(node, "getmempoolentry", [txid])
+                    mempool_cache[txid] = True
+                except RuntimeError as e:
+                    if not _is_not_in_mempool_err(e):
+                        raise
+                    # Re-check gettransaction before treating as evicted: a block may have mined
+                    # txid between listsinceblock and getmempoolentry.
+                    tx_info = rpc(node, "gettransaction", [txid], wallet)
+                    if int(tx_info.get("confirmations", 0)) >= 1:
+                        mempool_cache[txid] = True
+                    else:
+                        raise RuntimeError(
+                            "evicted/unmempooled 0-conf send %s (%s) still active in %s; inspect and abandon manually before recycling"
+                            % (txid, aid[:12], wallet)
+                        )
+        in_flight[aid] = in_flight.get(aid, 0) + int(round(abs(float(tx["amount"])) * NODE_ATOMS))
+    return in_flight
+
+
+# Canonical testnet bridged stablecoin asset IDs and display precisions.
+BRIDGED_ASSETS = {
+    "USDC.e": {"id": "9121a8204fda7aab6108b8e09b3a07aa5b7858df7b536393a5a8d636801aebfa", "prec": 6},
+    "EURC.e": {"id": "d1bb6f4d0d12dde93405c23da8da38c6d00270930d75b7cdcb91ad8f0646efef", "prec": 6},
+}
+
+
+def _acquire_wallet_lock(path, wait_seconds=15.0):
+    """Acquire an exclusive kernel flock on `path` without truncating or changing ownership.
+    Uses O_NOFOLLOW | O_NONBLOCK and verifies S_ISREG so a symlink or FIFO cannot hijack or hang
+    root, and explicitly fchmod(0o644) on creation so restrictive root umasks (077) still allow
+    the `takers` user to open and flock the file. Polls up to `wait_seconds` for LOCK_EX."""
+    import fcntl
+    import stat
+
+    flags_open = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags_open)
+    except FileNotFoundError:
+        try:
+            fd = os.open(path, flags_open | os.O_CREAT | os.O_EXCL, 0o644)
+            os.fchmod(fd, 0o644)
+        except FileExistsError:
+            fd = os.open(path, flags_open)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError("wallet lock %s is not a regular file" % path)
+    except Exception:
+        os.close(fd)
+        raise
+    fh = os.fdopen(fd, "rb")
+    deadline = time.monotonic() + max(0.0, float(wait_seconds))
+    while True:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fh
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                fh.close()
+                return None
+            time.sleep(0.1)
+
+
+def _live_wallet_spenders(wallet, proc_root="/proc"):
+    """Return PIDs of any live (non-zombie) seqob-cli covfill or covenant seqob-crosser process
+    targeting `wallet`. Called inside wallet.lock as a defense-in-depth guard so even if BOTH
+    volume-takers AND seqob-crosser die unexpectedly while an orphaned seqob-cli covfill still
+    runs (without inheriting fd 3), recycle-bridged skips cleanly instead of racing the wallet.
+    Fails closed (raises RuntimeError) if proc_root is unavailable or inspection hits a
+    permission/IO error other than a vanished process (ENOENT/ESRCH)."""
+    me = os.getpid()
+    found = []
+    if not os.path.isdir(proc_root):
+        raise RuntimeError("process directory %s is unavailable; refusing to skip orphan spender check" % proc_root)
+    for ent in os.listdir(proc_root):
+        if not ent.isdigit():
+            continue
+        pid = int(ent)
+        if pid == me:
+            continue
+        try:
+            with open(os.path.join(proc_root, ent, "stat"), "r") as sf:
+                st = sf.read()
+            rp = st.rfind(")")
+            if rp < 0:
+                raise RuntimeError("malformed %s/%s/stat while checking active wallet spenders" % (proc_root, ent))
+            state = st[rp + 2:].split(" ", 1)[0]
+            if state in ("Z", "X"):
+                continue
+            with open(os.path.join(proc_root, ent, "cmdline"), "rb") as cf:
+                raw = cf.read()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError as e:
+            raise RuntimeError("unable to inspect %s/%s for active wallet spenders: %s" % (proc_root, ent, e)) from e
+        argv = [x.decode("utf-8", "replace") for x in raw.split(b"\x00") if x]
+        if not argv:
+            continue
+        prog = os.path.basename(argv[0])
+        has_wallet = False
+        for i, arg in enumerate(argv):
+            if arg == "-seq-wallet" and i + 1 < len(argv) and argv[i + 1] == wallet:
+                has_wallet = True
+                break
+            if arg == ("-seq-wallet=" + wallet):
+                has_wallet = True
+                break
+        if not has_wallet:
+            continue
+        if prog == "seqob-cli" and "covfill" in argv:
+            found.append(pid)
+        elif prog == "seqob-crosser" and "-take" in argv:
+            for i, arg in enumerate(argv):
+                if arg == "-take-families" and i + 1 < len(argv) and "covenant" in argv[i + 1].lower():
+                    found.append(pid)
+                    break
+                if arg.startswith("-take-families=") and "covenant" in arg.lower():
+                    found.append(pid)
+                    break
+    return found
+
+
+def _fee_candidates_from_utxos(node, confirmed_utxos, used_fee_keys, exclude_ids):
+    """Rank accepted non-bridged fee assets strictly by remaining confirmed, spendable, unused
+    wallet UTXOs (never by unconfirmed trusted balances). Returns a list of
+    (rpc_fee_key, display_name, asset_id, ordered_utxos) ordered best-value-first, where each
+    asset's UTXOs are ordered smallest-sufficient-first (>= 10000 atoms before smaller dust)
+    so recycling does not consume huge coins needed by concurrent covenant takes."""
+    rates = rpc(node, "getfeeexchangerates")
+    lab = labels(node)
+    id2label = {v.lower(): k for k, v in lab.items()}
+    lab_lower = {k: v.lower() for k, v in lab.items()}
+    excl = {str(x).lower() for x in exclude_ids}
+    bridged_re = re.compile(r"^(USDC|EURC)", re.I)
+
+    by_aid = {}
+    for u in confirmed_utxos:
+        if not u.get("spendable", True):
+            continue
+        if (u["txid"], u["vout"]) in used_fee_keys:
+            continue
+        uaid = str(u.get("asset", "")).lower()
+        if not uaid:
+            continue
+        by_aid.setdefault(uaid, []).append(u)
+
+    ranked = []
+    for rate_key, rate in rates.items():
+        if not rate:
+            continue
+        aid = lab_lower.get(rate_key, str(rate_key).lower())
+        if aid in excl or str(rate_key).lower() in excl:
+            continue
+        key = id2label.get(aid, rate_key)
+        if bridged_re.match(key) or bridged_re.match(rate_key):
+            continue
+        coins = by_aid.get(aid)
+        if not coins:
+            continue
+        total_units = sum(float(u["amount"]) for u in coins)
+        val = total_units * float(rate)
+        if val <= 0:
+            continue
+        # Prefer smallest coins >= 10,000 atoms (0.0001 node units) so large coins stay confirmed
+        # for covenant takes, falling back to largest-first among sub-threshold dust.
+        big = sorted([u for u in coins if int(round(float(u["amount"]) * NODE_ATOMS)) >= 10000],
+                     key=lambda u: float(u["amount"]))
+        dust = sorted([u for u in coins if int(round(float(u["amount"]) * NODE_ATOMS)) < 10000],
+                      key=lambda u: float(u["amount"]), reverse=True)
+        ranked.append((val, key, key if key != aid else aid[:8], aid, big + dust))
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    return [(k, disp, aid, coins) for _, k, disp, aid, coins in ranked]
+
+
+def cmd_recycle_bridged(a):
+    """Closed-loop recycle of existing backed bridged assets (USDC.e, EURC.e) from the
+    volume-taker RPC wallet (which receives them on covenant sells) back to the interactive
+    same-chain taker address (which spends them on same-chain buys). Never mints and never
+    spends from treasury2026 or maker-bridged."""
+    import math
+
+    allowed_wallets = {"volume-taker"}
+    if a.wallet not in allowed_wallets or a.wallet in ALLOWED_SOURCES or REFUSED.search(a.wallet):
+        die("recycle-bridged may only spend from %s, refused wallet %s" % (", ".join(sorted(allowed_wallets)), a.wallet))
+    for name, val, lo in (
+        ("target_units", a.target_units, 1e-6),
+        ("floor_units", a.floor_units, 0.0),
+        ("reserve_units", a.reserve_units, 0.0),
+        ("min_split_units", a.min_split_units, 1e-6),
+        ("lock_wait_seconds", getattr(a, "lock_wait_seconds", 15.0), 0.0),
+    ):
+        if not math.isfinite(val) or val < lo:
+            die("invalid --%s: %r" % (name.replace("_", "-"), val))
+    if a.floor_units > a.target_units:
+        die("--floor-units (%s) exceeds --target-units (%s)" % (a.floor_units, a.target_units))
+    if a.splits < 1:
+        die("invalid --splits: %r" % (a.splits,))
+
+    allowed_bridged = set(BRIDGED_ASSETS)
+    tickers = list(dict.fromkeys(t.strip() for t in a.tickers.split(",") if t.strip()))
+    if not tickers:
+        die("recycle-bridged: empty --tickers")
+    for t in tickers:
+        if t not in allowed_bridged:
+            die("recycle-bridged is restricted to bridged assets (%s), refused %s" % (", ".join(sorted(allowed_bridged)), t))
+
+    with open(a.targets) as tfh:
+        tcfg = json.load(tfh)
+    expected = (tcfg.get("consumers", {}).get("volume-taker-interactive") or {}).get("address", "")
+    if not expected or a.address != expected:
+        die("recycle-bridged address %s does not match volume-taker-interactive in %s" % (a.address, a.targets))
+
+    # Validate assets file strictly BEFORE any RPC or locking: reject duplicate ticker definitions,
+    # bad precision, wrong canonical asset IDs, or non-bridged aliases.
+    asset_rows = assets_of(a.assets)
+    assets = {}
+    for row in asset_rows:
+        if row["t"] in assets:
+            die("recycle-bridged: duplicate ticker %s in %s" % (row["t"], a.assets))
+        assets[row["t"]] = {"t": row["t"], "feed": row["feed"], "id": str(row["id"]).lower(), "prec": int(row["prec"])}
+    missing_bridged = [k for k in sorted(allowed_bridged) if k not in assets]
+    if missing_bridged:
+        die("recycle-bridged: assets file %s is missing bridged asset definitions: %s" % (a.assets, ", ".join(missing_bridged)))
+    for k, spec in sorted(BRIDGED_ASSETS.items()):
+        row = assets[k]
+        if row["id"] != spec["id"] or row["prec"] != spec["prec"]:
+            die("recycle-bridged: %s in %s does not match canonical bridged asset (%s prec %d)" % (
+                k, a.assets, spec["id"], spec["prec"]))
+    bridged_ids = {spec["id"] for spec in BRIDGED_ASSETS.values()}
+    for row in assets.values():
+        if row["t"] not in allowed_bridged and row["id"] in bridged_ids:
+            die("recycle-bridged: non-bridged asset %s in %s aliases a bridged asset ID" % (row["t"], a.assets))
+
+    if not a.lock_file:
+        die("recycle-bridged: --lock-file must be non-empty")
+
+    # Quick non-blocking pre-check / read-only scantxoutset happens OUTSIDE the exclusive wallet
+    # lock so a slow UTXO scan never blocks concurrent covenant takes waiting on wallet.lock.
+    # Acquire LOCK_EX right before wallet inspection/reconciliation/broadcast (~150ms critical section).
+    node_labels = labels(a.node)
+    for k, spec in sorted(BRIDGED_ASSETS.items()):
+        if k in node_labels and str(node_labels[k]).lower() != spec["id"]:
+            die("recycle-bridged: node label %s (%s) does not match canonical bridged asset %s" % (
+                k, node_labels[k], spec["id"]))
+
+    if a.dry_run:
+        if a.wallet not in rpc(a.node, "listwallets"):
+            die("recycle-bridged: wallet %s is not loaded on %s (dry-run will not load it)" % (a.wallet, a.node))
+    else:
+        state = ensure_loaded(a.node, a.wallet)
+        if state == "absent":
+            die("recycle-bridged: wallet %s does not exist on %s" % (a.wallet, a.node))
+    addr_info = rpc(a.node, "getaddressinfo", [a.address], a.wallet)
+    if addr_info.get("ismine"):
+        die("recycle-bridged: destination %s belongs to sending wallet %s" % (a.address, a.wallet))
+
+    requested_aids = {BRIDGED_ASSETS[t]["id"] for t in tickers}
+    # Scan confirmed holdings at a.address OUTSIDE wallet.lock so slow UTXO scans never block
+    # covenant takes. Once holding wallet.lock, verify scantxoutset's `bestblock` is still on the
+    # active chain (confirmations >= 1) before calling listsinceblock; if a reorg disconnected it,
+    # release the lock and rescan once outside the lock.
+    lock_fh = None
+    confirmed_at_addr = None
+    scan_bestblock = None
+    for scan_attempt in range(2):
+        confirmed_at_addr = {BRIDGED_ASSETS[t]["id"]: onchain_at(a.node, a.address, BRIDGED_ASSETS[t]["id"]) for t in tickers}
+        scan_bestblock = (_SCANS.get((a.node, a.address)) or {}).get("bestblock")
+        if not isinstance(scan_bestblock, str) or not re.fullmatch(r"[0-9a-f]{64}", scan_bestblock.lower()):
+            die("recycle-bridged: scantxoutset returned no valid bestblock for %s; refusing to recycle without reconciliation boundary" % a.address)
+        scan_bestblock = scan_bestblock.lower()
+        lock_fh = _acquire_wallet_lock(a.lock_file, getattr(a, "lock_wait_seconds", 15.0))
+        if lock_fh is None:
+            print("  recycle-bridged: %s busy; skipped" % a.lock_file)
+            return
+        try:
+            hdr = rpc(a.node, "getblockheader", [scan_bestblock])
+            if int(hdr.get("confirmations", -1)) >= 1:
+                break
+        except Exception:
+            pass
+        # Snapshot block was orphaned by a chain reorg: drop lock and rescan outside the lock.
+        lock_fh.close()
+        lock_fh = None
+        _SCANS.pop((a.node, a.address), None)
+        if scan_attempt == 1:
+            die("recycle-bridged: scantxoutset bestblock %s orphaned by reorg after rescan" % scan_bestblock)
+
+    try:
+        orphans = _live_wallet_spenders(a.wallet)
+        if orphans:
+            print("  recycle-bridged: active wallet spender pid(s) %s targeting %s; skipped" % (
+                ",".join(str(p) for p in orphans), a.wallet))
+            return
+        # Capture a consistent snapshot of BOTH pending sends (listsinceblock) AND confirmed UTXOs
+        # (listunspent) where getbestblockhash is identical before and after both calls (retrying
+        # up to 3 times if a block or reorg lands mid-snapshot) so wallet_tip represents the exact
+        # chain state for both reconciliation and reserve/fee coin selection.
+        wallet_tip = None
+        in_flight = None
+        all_confirmed_utxos = None
+        for _ in range(3):
+            tip_before = str(rpc(a.node, "getbestblockhash", [])).lower()
+            snap_in_flight = _pending_mempool_sends_to(a.node, a.wallet, a.address, requested_aids, since_block=scan_bestblock)
+            snap_utxos = [u for u in rpc(a.node, "listunspent", [1, 9999999], a.wallet)
+                          if u.get("spendable", True)]
+            tip_after = str(rpc(a.node, "getbestblockhash", [])).lower()
+            if tip_before == tip_after:
+                wallet_tip = tip_before
+                in_flight = snap_in_flight
+                all_confirmed_utxos = snap_utxos
+                break
+        if wallet_tip is None:
+            die("recycle-bridged: chain tip changed repeatedly during wallet snapshot; refusing inconsistent state")
+        used_fee_keys = set()
+        failed = False
+        abort_all = False
+        for t in tickers:
+            if abort_all:
+                break
+            spec = BRIDGED_ASSETS[t]
+            scale = 10 ** spec["prec"]
+            aid = spec["id"]
+            held_addr = confirmed_at_addr[aid] + in_flight.get(aid, 0)
+            target_atoms = int(round(a.target_units * scale))
+            floor_atoms = int(round(a.floor_units * scale))
+            reserve_atoms = int(round(a.reserve_units * scale))
+            min_split_atoms = max(1, int(round(a.min_split_units * scale)))
+
+            utxos = [u for u in all_confirmed_utxos if str(u.get("asset", "")).lower() == aid]
+            reserve_utxos, surplus_utxos, avail_confirmed = _select_confirmed_reserve_utxos(utxos, reserve_atoms)
+            chunks = recycle_bridged_plan(held_addr, avail_confirmed, target_atoms, floor_atoms, 0, a.splits, min_split_atoms)
+            if not chunks:
+                if held_addr >= floor_atoms:
+                    print("  recycle %s: addr=%d avail_above_reserve=%d (floor=%d target=%d reserve=%d) enough" % (
+                        t, held_addr, avail_confirmed, floor_atoms, target_atoms, reserve_atoms))
+                else:
+                    print("  recycle %s: waiting (addr=%d below floor=%d, avail_above_reserve=%d < min_split=%d)" % (
+                        t, held_addr, floor_atoms, avail_confirmed, min_split_atoms))
+                continue
+            if a.dry_run:
+                bundles = _partition_disjoint_bundles(surplus_utxos, sum(chunks), a.splits, min_split_atoms)
+                if not bundles:
+                    print("  recycle %s: waiting (addr=%d below floor=%d, avail_above_reserve=%d < min_split=%d)" % (
+                        t, held_addr, floor_atoms, avail_confirmed, min_split_atoms))
+                    continue
+                print("  recycle %s: would move %d atoms (%d disjoint txs: %s, keeping %d reserve UTXOs untouched) from %s to %s" % (
+                    t, sum(amt for _, amt in bundles), len(bundles), [amt for _, amt in bundles], len(reserve_utxos), a.wallet, a.address))
+                continue
+
+            fee_cands = _fee_candidates_from_utxos(a.node, all_confirmed_utxos, used_fee_keys, bridged_ids | {aid})
+            if not fee_cands:
+                print("  recycle %s: %s has no unused confirmed non-bridged fee UTXO" % (t, a.wallet))
+                failed = True
+                continue
+            # Try ranked confirmed fee assets in order; if a small fee coin cannot cover the fee
+            # during pre-broadcast construction, retry with the largest remaining unused coin of
+            # the SAME asset before falling back to the next fee asset. Any ambiguous
+            # sendrawtransaction error halts the entire run immediately.
+            txids = []
+            moved_atoms = 0
+            chosen_fee_name = fee_cands[0][1]
+            planned_bundles = 0
+            for fee_key, fee_name, fee_aid, avail_fee_utxos in fee_cands:
+                effective_splits = min(a.splits, len(avail_fee_utxos))
+                bundles = _partition_disjoint_bundles(surplus_utxos, sum(chunks), effective_splits, min_split_atoms)
+                if not bundles:
+                    continue
+                chosen_fee_name = fee_name
+                planned_bundles = len(bundles)
+                cand_failed_pre_broadcast = False
+                fee_pool = list(avail_fee_utxos)
+                for bundle_utxos, send_atoms in bundles:
+                    outputs = [{a.address: float("%.8f" % (send_atoms / NODE_ATOMS)), "asset": aid}]
+                    signed = None
+                    chosen_fee_utxo = None
+                    last_build_err = None
+                    # Try preferred smallest-sufficient coin first; if fundrawtransaction rejects it
+                    # (e.g. coin too small for fee), retry with the largest remaining coin in fee_pool.
+                    tried_indices = []
+                    if fee_pool:
+                        tried_indices.append(0)
+                        if len(fee_pool) > 1:
+                            largest_idx = max(range(len(fee_pool)), key=lambda i: float(fee_pool[i]["amount"]))
+                            if largest_idx != 0:
+                                tried_indices.append(largest_idx)
+                    for pick_i in tried_indices:
+                        fee_utxo = fee_pool[pick_i]
+                        inputs = [{"txid": u["txid"], "vout": u["vout"]} for u in bundle_utxos] + [
+                            {"txid": fee_utxo["txid"], "vout": fee_utxo["vout"]}
+                        ]
+                        try:
+                            raw = rpc(a.node, "createrawtransaction", [inputs, outputs])
+                            funded = rpc(a.node, "fundrawtransaction", [raw, {"fee_asset": fee_key, "lockUnspents": False, "add_inputs": False}], a.wallet)
+                            s_tx = rpc(a.node, "signrawtransactionwithwallet", [funded["hex"]], a.wallet)
+                            if not s_tx.get("complete"):
+                                raise RuntimeError("signrawtransactionwithwallet incomplete: %s" % s_tx.get("errors"))
+                            signed = s_tx
+                            chosen_fee_utxo = fee_utxo
+                            fee_pool.pop(pick_i)
+                            break
+                        except Exception as e:  # noqa: BLE001
+                            last_build_err = e
+                    if signed is None:
+                        print("  recycle %s: build tx (%d atoms, fee %s) failed: %s" % (t, send_atoms, fee_name, str(last_build_err)[:160]))
+                        if not txids:
+                            cand_failed_pre_broadcast = True
+                        else:
+                            failed = True
+                        break
+                    # Re-verify BOTH scan_bestblock and wallet_tip remain on the active chain right
+                    # before broadcast so a mid-run reorg disconnecting newer blocks (e.g. a newly
+                    # confirmed reserve or fee coin) cannot invalidate confirmed reserve invariants.
+                    try:
+                        for chk_hash in dict.fromkeys((scan_bestblock, wallet_tip)):
+                            hdr_now = rpc(a.node, "getblockheader", [chk_hash])
+                            if int(hdr_now.get("confirmations", -1)) < 1:
+                                raise RuntimeError("block %s orphaned mid-run" % chk_hash[:12])
+                    except Exception as e:  # noqa: BLE001
+                        print("  recycle %s: chain recheck before broadcast failed; stopping further recycle txs: %s" % (
+                            t, str(e)[:160]))
+                        failed = True
+                        abort_all = True
+                        break
+                    # Reserve fee outpoint BEFORE broadcast so an ambiguous RPC error never reuses it.
+                    used_fee_keys.add((chosen_fee_utxo["txid"], chosen_fee_utxo["vout"]))
+                    try:
+                        txid = rpc(a.node, "sendrawtransaction", [signed["hex"]])
+                        if not isinstance(txid, str) or not re.fullmatch(r"[0-9a-f]{64}", txid.lower()):
+                            raise RuntimeError("invalid txid returned by sendrawtransaction: %r" % (txid,))
+                    except Exception as e:  # noqa: BLE001
+                        print("  recycle %s: broadcast (%d atoms, fee %s) failed; stopping further recycle txs: %s" % (
+                            t, send_atoms, fee_name, str(e)[:160]))
+                        failed = True
+                        abort_all = True
+                        break
+                    txids.append(txid)
+                    moved_atoms += send_atoms
+                if txids or abort_all or not cand_failed_pre_broadcast:
+                    break
+            if not txids and not abort_all and not failed:
+                failed = True
+            if txids or planned_bundles:
+                print("  recycle %s: moved %d/%d disjoint txs (%d atoms) from %s to %s (fee in %s): %s" % (
+                    t, len(txids), planned_bundles, moved_atoms, a.wallet, a.address, chosen_fee_name, ",".join(txids)))
+        if failed:
+            sys.exit(1)
+    finally:
+        if lock_fh is not None:
+            lock_fh.close()
+
+
 def main():
     import argparse
     ap = argparse.ArgumentParser()
@@ -1420,13 +2090,21 @@ def main():
     c.add_argument("--awaiting", default="")
     c = sp.add_parser("books"); c.add_argument("--relay"); c.add_argument("--assets"); c.add_argument("--min", type=int, default=8); c.add_argument("--minutes", type=int, default=10)
     c.add_argument("--awaiting", default=""); c.add_argument("--strict", action="store_true")
+    c = sp.add_parser("recycle-bridged"); c.add_argument("--node", default="dexnode"); c.add_argument("--wallet", default="volume-taker")
+    c.add_argument("--address", required=True); c.add_argument("--assets", required=True); c.add_argument("--targets", required=True)
+    c.add_argument("--tickers", default="USDC.e,EURC.e")
+    c.add_argument("--target-units", type=float, default=3.0); c.add_argument("--floor-units", type=float, default=1.8)
+    c.add_argument("--reserve-units", type=float, default=0.8); c.add_argument("--splits", type=int, default=4)
+    c.add_argument("--min-split-units", type=float, default=0.35); c.add_argument("--lock-file", default="/var/lib/volume-takers/state/wallet.lock")
+    c.add_argument("--lock-wait-seconds", type=float, default=15.0)
+    c.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     for k in ("awaiting", "partial"):
         if hasattr(a, k):
             setattr(a, k, set(x for x in getattr(a, k).split(",") if x))
     {"budget": cmd_budget, "arca-float": cmd_arca_float, "bark-refill": cmd_bark_refill, "wallets": cmd_wallets, "mint": cmd_mint, "floors": cmd_floors, "plan-targets": cmd_plan_targets, "accounts": cmd_accounts, "plan-sc": cmd_plan_sc, "plan-covseed": cmd_plan_covseed,
      "leafcfg": cmd_leafcfg, "plan-leaf": cmd_plan_leaf, "quotes": cmd_quotes, "fund": cmd_fund, "waitconf": cmd_waitconf, "oceancheck": cmd_oceancheck,
-     "books": cmd_books}[a.cmd](a)
+     "books": cmd_books, "recycle-bridged": cmd_recycle_bridged}[a.cmd](a)
 
 
 if __name__ == "__main__":

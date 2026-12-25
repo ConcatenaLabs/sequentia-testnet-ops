@@ -36,7 +36,725 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
+import { pathToFileURL } from 'node:url'
 
+// ---- pure anti-collision & cooldown helpers (exported for unit tests)
+const MAKER_PUBKEY_RE = /^(?:[0-9a-fA-F]{64}|[0-9a-fA-F]{66})$/
+export function makerOfOffer (offer) {
+  if (typeof offer !== 'string') return null
+  const idx = offer.indexOf(':')
+  if (idx <= 0 || idx === offer.length - 1) return null
+  const pub = offer.slice(0, idx)
+  const offerId = offer.slice(idx + 1).trim()
+  if (!offerId) return null
+  return MAKER_PUBKEY_RE.test(pub) ? pub.toLowerCase() : null
+}
+export function payAssetOf (pair, side) {
+  return side === 'buy' ? pair.quote : pair.base
+}
+export function isPlnOfferBusyError (msg) {
+  const s = String(msg ?? '')
+  return (
+    s.includes('busy: another swap is in flight') ||
+    s.includes('offer has a lift in progress') ||
+    s.includes('stale_offer:') ||
+    s.includes('maker is not connected')
+  )
+}
+export function isPlnSizeRaceError (msg) {
+  return String(msg ?? '').includes('take_amount exceeds active_amount')
+}
+export function isPlnNoOfferError (msg) {
+  return /^no (?:ask|bid) offer on the allowed rails/.test(String(msg ?? ''))
+}
+export function slotKeyOf (rail, pairKey, side) {
+  // Tree swaps may flip sides based on per-wallet inventory, so lock tree per pair;
+  // pln and onchain have disjoint buy/sell maker processes, so lock per (pair, side).
+  return rail === 'tree' ? `${rail}:${pairKey}` : `${rail}:${pairKey}:${side}`
+}
+export function parseFamilies (raw) {
+  const list = String(raw || 'covenant,samechain').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
+  return list.length ? list : ['covenant', 'samechain']
+}
+export function isOnchainCollisionError (msg) {
+  const s = String(msg ?? '')
+  return (
+    s.includes('offer has a lift in progress') ||
+    (s.includes('covenant coin') && s.includes('is spent')) ||
+    s.includes('is not an unspent utxo') ||
+    s.includes('txn-mempool-conflict')
+  )
+}
+export function parseNonNegInt (raw, fallback, label, { min = 0, max = Number.MAX_SAFE_INTEGER } = {}) {
+  if (raw == null) return fallback
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || !Number.isInteger(raw) || raw < min || raw > max) {
+    throw new Error(`invalid ${label}: ${JSON.stringify(raw)}`)
+  }
+  return raw
+}
+export function mergeAvoid (baseAvoid, extraAvoid) {
+  const seen = new Set()
+  const out = []
+  for (const list of [baseAvoid, extraAvoid]) {
+    if (!Array.isArray(list)) continue
+    for (const raw of list) {
+      const k = String(raw || '').trim()
+      if (!k) continue
+      const norm = MAKER_PUBKEY_RE.test(k) ? k.toLowerCase() : k
+      if (seen.has(norm)) continue
+      seen.add(norm)
+      out.push(norm)
+    }
+  }
+  return out
+}
+export function createMakerCooldown (nowFn = () => Date.now()) {
+  const buckets = new Map()      // slotKey -> Map<makerPubkey, { exp, pinned }>
+  const slotCooldowns = new Map() // slotKey -> exp (whole-slot pin when committed failure lacked offer)
+  function prune (slotKey, t = nowFn()) {
+    const m = buckets.get(slotKey)
+    if (!m) return null
+    for (const [pub, entry] of m) {
+      if (entry.exp <= t) m.delete(pub)
+    }
+    if (!m.size) { buckets.delete(slotKey); return null }
+    return m
+  }
+  return {
+    mark (slotKey, offerOrPub, ms, { pinned = false } = {}) {
+      if (!(ms > 0)) return null
+      const pub = MAKER_PUBKEY_RE.test(String(offerOrPub || '')) ? String(offerOrPub).toLowerCase() : makerOfOffer(offerOrPub)
+      if (!pub) return null
+      const t = nowFn()
+      let m = buckets.get(slotKey)
+      if (!m) { m = new Map(); buckets.set(slotKey, m) }
+      const exp = t + ms
+      const prev = m.get(pub)
+      const nextExp = prev && prev.exp > exp ? prev.exp : exp
+      const nextPinned = Boolean((prev && prev.pinned) || pinned)
+      m.set(pub, { exp: nextExp, pinned: nextPinned })
+      return pub
+    },
+    markSlot (slotKey, ms) {
+      if (!(ms > 0)) return
+      const exp = nowFn() + ms
+      const prev = slotCooldowns.get(slotKey) || 0
+      if (exp > prev) slotCooldowns.set(slotKey, exp)
+    },
+    isSlotCooling (slotKey) {
+      const exp = slotCooldowns.get(slotKey) || 0
+      if (!exp) return false
+      if (exp <= nowFn()) { slotCooldowns.delete(slotKey); return false }
+      return true
+    },
+    dropOldest (slotKey) {
+      const m = prune(slotKey)
+      if (!m || !m.size) return null
+      let oldestPub = null, oldestExp = Infinity
+      for (const [pub, entry] of m) {
+        if (entry.pinned) continue
+        if (entry.exp < oldestExp) { oldestExp = entry.exp; oldestPub = pub }
+      }
+      if (oldestPub != null) m.delete(oldestPub)
+      if (!m.size) buckets.delete(slotKey)
+      return oldestPub
+    },
+    active (slotKey) {
+      const m = prune(slotKey)
+      return m ? [...m.keys()] : []
+    },
+    count (slotKey) {
+      const m = prune(slotKey)
+      return m ? m.size : 0
+    },
+  }
+}
+
+export async function runPlnTakeWithRetry ({
+  plnKey,
+  cooldown,
+  settleCooldownMs,
+  busyCooldownMs,
+  maxRetries,
+  maxAvoid,
+  takeFn,
+  isStopping = () => false,
+}) {
+  let clearedForZero = false
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const avoid = cooldown.active(plnKey)
+    try {
+      const r = await takeFn(avoid)
+      if (r?.offer) cooldown.mark(plnKey, r.offer, settleCooldownMs)
+      return r
+    } catch (e) {
+      if (isStopping()) throw e
+      if (e?.committed) {
+        const pinned = e?.offer ? cooldown.mark(plnKey, e.offer, busyCooldownMs, { pinned: true }) : null
+        if (!pinned && typeof cooldown.markSlot === 'function') {
+          // Timeout/signal or malformed offer prevented per-maker pinning; pin the whole
+          // (pair, side) slot for busyCooldownMs so the next launch cannot re-commit immediately.
+          cooldown.markSlot(plnKey, busyCooldownMs)
+        }
+        throw e
+      }
+      const busy = isPlnOfferBusyError(e?.message)
+      const sizeRace = isPlnSizeRaceError(e?.message)
+      if (isPlnNoOfferError(e?.message) && avoid.length > 0 && !clearedForZero && attempt < maxRetries) {
+        // Cooldown excluded the only available/sizeable maker(s) for this pair-side: release the
+        // oldest non-pinned cooled maker and try once more so a thin book never self-starves
+        // (while never evicting a maker pinned by a post-commit failure).
+        const dropped = cooldown.dropOldest(plnKey)
+        if (dropped != null) {
+          clearedForZero = true
+          continue
+        }
+      }
+      const marked = e?.offer
+        ? cooldown.mark(plnKey, e.offer, busy ? busyCooldownMs : settleCooldownMs)
+        : null
+      // Pure-LN swaps are atomic and pre-commit rejections (409 / busy / stale offer / size race)
+      // happen before any HTLC is sent; once we successfully extracted and cooled down the
+      // rejecting maker pubkey, fall through to the next price level up to maxRetries.
+      if ((busy || sizeRace) && marked && attempt < maxRetries && cooldown.count(plnKey) < maxAvoid) {
+        continue
+      }
+      throw e
+    }
+  }
+  throw new Error('pln take retry loop terminated without a result')
+}
+
+export function trimTradesWindow (trades, cutoffMs, rails = ['tree', 'pln', 'onchain'], keepPerRail = 50) {
+  const keepIdx = new Set()
+  for (const rail of rails) {
+    let seen = 0
+    for (let i = trades.length - 1; i >= 0 && seen < keepPerRail; i--) {
+      if (trades[i].rail === rail) { keepIdx.add(i); seen++ }
+    }
+  }
+  let write = 0
+  for (let i = 0; i < trades.length; i++) {
+    if (trades[i].t >= cutoffMs || keepIdx.has(i)) trades[write++] = trades[i]
+  }
+  trades.length = write
+  return trades
+}
+
+const activeChildGroups = new Set()
+const activeLockWaiters = new Set()
+export function killActiveSubprocesses (sig = 'SIGTERM') {
+  for (const proc of [...activeLockWaiters]) {
+    try { proc.kill(sig) } catch {}
+  }
+  for (const pid of [...activeChildGroups]) {
+    try { process.kill(-pid, sig) } catch {
+      try { process.kill(pid, sig) } catch {}
+    }
+  }
+}
+
+function scanGroupZombies (pid) {
+  const zombies = []
+  for (const ent of fs.readdirSync('/proc')) {
+    if (!/^\d+$/.test(ent)) continue
+    let stat
+    try { stat = fs.readFileSync(`/proc/${ent}/stat`, 'utf8') } catch { return null }
+    const rp = stat.lastIndexOf(')')
+    if (rp < 0) return null
+    const rest = stat.slice(rp + 2).split(' ')
+    const state = rest[0]
+    const pgrp = Number(rest[2])
+    if (pgrp === pid) {
+      if (state !== 'Z' && state !== 'X') return null
+      zombies.push(ent)
+    }
+  }
+  return zombies.sort().join(',')
+}
+
+function isGroupAlive (pid) {
+  if (pid == null) return false
+  try { process.kill(-pid, 0) } catch (e) { return e?.code === 'EPERM' }
+  // On Linux, a killed grandchild waiting to be reaped by a non-reaping subreaper stays a 'Z'
+  // zombie and keeps kill(-pid, 0) succeeding. Require TWO consecutive clean /proc scans with
+  // the exact same non-empty zombie PID set and zero live members/errors: because fork() inserts
+  // any new child into /proc before the parent can become a zombie, a second pass after observing
+  // the parent as 'Z' is guaranteed to see the child if a fork-and-exit race occurred.
+  try {
+    const z1 = scanGroupZombies(pid)
+    if (!z1) return true
+    const z2 = scanGroupZombies(pid)
+    if (!z2 || z2 !== z1) return true
+    return false
+  } catch {
+    return true
+  }
+}
+
+function waitGroupGone (pid, maxMs, retrySig = null) {
+  return new Promise((resolve) => {
+    if (!isGroupAlive(pid)) return resolve(true)
+    const deadline = maxMs == null ? Infinity : Date.now() + maxMs
+    const iv = setInterval(() => {
+      if (!isGroupAlive(pid)) { clearInterval(iv); resolve(true); return }
+      if (retrySig) { try { process.kill(-pid, retrySig) } catch {} }
+      if (Date.now() >= deadline) { clearInterval(iv); resolve(false) }
+    }, 25)
+  })
+}
+
+export function runSubprocessTake ({
+  bin,
+  args,
+  takeDir,
+  timeoutMs = 600000,
+  killGraceMs = 5000,
+  lockFd = null,
+  broadcastArchivePath = null,
+}) {
+  return new Promise((resolve, reject) => {
+    let out = '', outTruncated = false, errHead = '', errTail = '', streamErrored = false, finished = false, spawned = false, timedOut = false
+    let killHard = null, terminating = false
+    const MAX_OUT = 32768
+    const MAX_ERR_PART = 8192
+    const MAX_CARRY = 2048
+    const OVERLAP = 256
+    const MAX_ARCHIVE_BYTES = 4 * 1024 * 1024
+    const primaryHashLines = []
+    const primaryPhraseLines = []
+    const secondaryCommitLines = []
+    const diagLines = []
+    // Separate hash bucket (H=<64-hex>) from phrase-only bucket ("paying maker hold" /
+    // "funds now committed") so 64 phrase-only lines can NEVER crowd out an actual payment hash.
+    const PRIMARY_HASH_RE = /\bH=[0-9a-f]{64}\b/gi
+    const PRIMARY_PHRASE_RE = /(?:\bfunds now committed\b|\bpaying maker hold\b)/gi
+    const SECONDARY_COMMIT_RE = /(?:\bpay_?hash=[0-9a-f]{16,}\b|\bpayment_?hash=[0-9a-f]{16,}\b)/gi
+    const DIAG_RE = /\b(?:preimage|invoice|htlc|broadcast|txid)\b/i
+    const extractWindow = (ln, idx, len) => {
+      const start = Math.max(0, idx - 128)
+      const end = Math.min(ln.length, Math.max(start + 512, idx + len + 128))
+      return ln.slice(start, end)
+    }
+    const recordRecovery = (ln) => {
+      let matchedPrimary = false
+      PRIMARY_HASH_RE.lastIndex = 0
+      let hm
+      while ((hm = PRIMARY_HASH_RE.exec(ln)) !== null) {
+        matchedPrimary = true
+        if (primaryHashLines.length < 64) primaryHashLines.push(extractWindow(ln, hm.index, hm[0].length))
+      }
+      if (!matchedPrimary) {
+        PRIMARY_PHRASE_RE.lastIndex = 0
+        const pm = PRIMARY_PHRASE_RE.exec(ln)
+        if (pm) {
+          matchedPrimary = true
+          if (primaryPhraseLines.length < 64) primaryPhraseLines.push(extractWindow(ln, pm.index, pm[0].length))
+        }
+      }
+      SECONDARY_COMMIT_RE.lastIndex = 0
+      let sm
+      while ((sm = SECONDARY_COMMIT_RE.exec(ln)) !== null) {
+        if (secondaryCommitLines.length < 64) secondaryCommitLines.push(extractWindow(ln, sm.index, sm[0].length))
+      }
+      if (!matchedPrimary) {
+        const dm = DIAG_RE.exec(ln)
+        if (dm && diagLines.length < 64) diagLines.push(extractWindow(ln, dm.index, dm[0].length))
+      }
+    }
+    // Incremental overlapping stream scanner used for BOTH stdout and stderr: scans every
+    // newline-delimited line AND scans the full carry window before keeping a 256-char overlap,
+    // guaranteeing tokens <= 256 chars (such as H=<64-hex>) are never split across chunk cuts
+    // even on whitespace-free multi-megabyte streams or truncated stdout.
+    const makeStreamScanner = () => {
+      let carry = ''
+      return {
+        push (s) {
+          let start = 0
+          while (start < s.length) {
+            const nl = s.indexOf('\n', start)
+            if (nl >= 0) {
+              const line = carry + s.slice(start, nl)
+              carry = ''
+              recordRecovery(line)
+              start = nl + 1
+            } else {
+              carry += s.slice(start)
+              while (carry.length > MAX_CARRY) {
+                recordRecovery(carry.slice(0, MAX_CARRY))
+                carry = carry.slice(MAX_CARRY - OVERLAP)
+              }
+              break
+            }
+          }
+        },
+        flush () {
+          if (carry) { recordRecovery(carry); carry = '' }
+        },
+      }
+    }
+    const errScanner = makeStreamScanner()
+    const outScanner = makeStreamScanner()
+    const appendStderr = (chunk) => {
+      const s = String(chunk)
+      if (errHead.length < MAX_ERR_PART) errHead += s.slice(0, MAX_ERR_PART - errHead.length)
+      errTail += s
+      if (errTail.length > MAX_ERR_PART) errTail = errTail.slice(-MAX_ERR_PART)
+      errScanner.push(s)
+    }
+    const appendStdout = (chunk) => {
+      const s = String(chunk)
+      outScanner.push(s)
+      out += s
+      if (out.length > MAX_OUT) { out = out.slice(-MAX_OUT); outTruncated = true }
+    }
+    const buildUnresolvedLog = (includeGeneralStderr) => {
+      errScanner.flush()
+      outScanner.flush()
+      const hasCommit = primaryHashLines.length > 0 || primaryPhraseLines.length > 0 || secondaryCommitLines.length > 0
+      // Only create unresolved.log when commitment evidence was emitted OR the process was force-killed/timed out
+      // (so harmless non-committed failures mentioning "invoice"/"htlc" do not accumulate take-* dirs).
+      if (!hasCommit && !includeGeneralStderr) return ''
+      const parts = []
+      if (primaryHashLines.length) parts.push('=== commitment hashes ===\n' + primaryHashLines.join('\n'))
+      if (primaryPhraseLines.length) parts.push('=== commitment lines ===\n' + primaryPhraseLines.join('\n'))
+      if (secondaryCommitLines.length) parts.push('=== secondary payment hashes ===\n' + secondaryCommitLines.join('\n'))
+      if (diagLines.length) parts.push('=== recovery diagnostics ===\n' + diagLines.join('\n'))
+      if (errHead) parts.push('=== stderr head ===\n' + errHead)
+      if (errTail && errTail !== errHead) parts.push('=== stderr tail ===\n' + errTail)
+      return parts.join('\n\n')
+    }
+    const archiveSettledBroadcasts = () => {
+      if (!broadcastArchivePath) return true
+      for (const fname of ['broadcasts.json', 'broadcasts.json.tmp']) {
+        let raw = ''
+        try { raw = fs.readFileSync(path.join(takeDir, fname), 'utf8').trim() } catch (e) {
+          if (e?.code === 'ENOENT') continue
+          return false
+        }
+        if (!raw || raw === '[]' || raw === '{}') continue
+        const line = JSON.stringify({ at: new Date().toISOString(), file: fname, broadcasts: raw }) + '\n'
+        const lineBytes = Buffer.byteLength(line)
+        if (lineBytes > MAX_ARCHIVE_BYTES) return false
+        try {
+          let curSize = 0
+          try {
+            curSize = fs.statSync(broadcastArchivePath).size
+          } catch (e) {
+            if (e?.code !== 'ENOENT') return false
+          }
+          if (curSize > 0 && curSize + lineBytes > MAX_ARCHIVE_BYTES) {
+            // Surface rotation errors (do NOT swallow and append past the size bound).
+            fs.renameSync(broadcastArchivePath, broadcastArchivePath + '.prev')
+          }
+          fs.appendFileSync(broadcastArchivePath, line)
+        } catch {
+          return false
+        }
+      }
+      return true
+    }
+    const hasRecoveryBroadcasts = () => {
+      for (const fname of ['broadcasts.json', 'broadcasts.json.tmp']) {
+        try {
+          const raw = fs.readFileSync(path.join(takeDir, fname), 'utf8').trim()
+          if (raw.length > 0 && raw !== '[]' && raw !== '{}') return true
+        } catch (err) {
+          if (err?.code !== 'ENOENT') return true
+        }
+      }
+      return false
+    }
+    const cleanupDir = (settled, preserveDir = false) => {
+      if (preserveDir) return
+      try {
+        // For settled one-shot takes, archive any nonempty broadcasts.json / broadcasts.json.tmp
+        // into the bounded settled-broadcasts.jsonl store before removing takeDir; if archiving
+        // fails, preserve takeDir.
+        const archived = settled ? archiveSettledBroadcasts() : false
+        const keepBroadcasts = (!settled || !archived) && hasRecoveryBroadcasts()
+        const ignored = keepBroadcasts
+          ? new Set(['journal.json', 'journal.json.tmp'])
+          : new Set(['journal.json', 'journal.json.tmp', 'broadcasts.json', 'broadcasts.json.lock', 'broadcasts.json.tmp'])
+        const files = fs.readdirSync(takeDir).filter((f) => !ignored.has(f))
+        if (!files.length) fs.rmSync(takeDir, { recursive: true, force: true })
+      } catch {}
+    }
+    const clearTimers = () => {
+      clearTimeout(kill)
+      if (killHard) clearTimeout(killHard)
+    }
+    const signalGroup = (sig) => {
+      if (p.pid != null) {
+        try { process.kill(-p.pid, sig); return } catch {}
+      }
+      try { p.kill(sig) } catch {}
+    }
+    const parseResult = () => {
+      const line = out.trim().split('\n').filter((l) => l.startsWith('{')).pop()
+      let j = {}; try { j = JSON.parse(line) } catch {}
+      return j
+    }
+    const ensureGroupDead = async () => {
+      if (p.pid == null || !isGroupAlive(p.pid)) return
+      if (!timedOut) {
+        // Let any cleanly exiting child finish its own deferred cleanup before signalling.
+        if (await waitGroupGone(p.pid, Math.min(500, killGraceMs))) return
+        signalGroup('SIGTERM')
+        if (await waitGroupGone(p.pid, Math.min(500, killGraceMs))) return
+      } else {
+        if (await waitGroupGone(p.pid, killGraceMs)) return
+      }
+      signalGroup('SIGKILL')
+      await waitGroupGone(p.pid, null, 'SIGKILL')
+    }
+    let streamsDone = Promise.resolve()
+    const finishAfterGroupGone = async (code, sig) => {
+      if (terminating || finished) return
+      terminating = true
+      clearTimers()
+      await ensureGroupDead()
+      // Allow already-buffered stdout/stderr pipe chunks to drain after group death before building
+      // unresolved.log or parsing stdout JSON (bounded so a stuck pipe never hangs).
+      await Promise.race([streamsDone, new Promise((r) => setTimeout(r, 250))])
+      if (finished) return
+      finished = true
+      if (p.pid != null) activeChildGroups.delete(p.pid)
+      const j = parseResult()
+      errScanner.flush()
+      outScanner.flush()
+      // seqob-crosser embeds seqob-cli stderr tail inside stdout JSON `j.error`; inspect segments
+      // too so commitment markers are captured even when JSON-escaped.
+      if (typeof j.error === 'string' && j.error) {
+        for (const seg of j.error.split(/\n|\s\|\s/)) recordRecovery(seg)
+      }
+      const hasJson = Object.keys(j).length > 0
+      const tail = errTail.trim().split('\n').slice(-4).join(' | ')
+      const isForcedKill = timedOut || sig === 'SIGTERM' || sig === 'SIGKILL'
+      const unexpectedExitCode = code !== 0 && code !== 1
+      const abnormalExit = timedOut || sig != null || streamErrored || outTruncated || unexpectedExitCode
+      // Settlement requires strict boolean true, exit code 0, and zero abnormal conditions.
+      const settledOk = j.settled === true && code === 0 && !abnormalExit
+      // Persist unresolved.log on ANY non-cleanly-settled take that emitted payment/commitment
+      // evidence (e.g. pure-LN "paying maker hold on H=...") regardless of exit code, AND on any
+      // abnormal termination/timeout/stream-error with stderr, so post-commit failures never lose IDs.
+      const unresolvedLog = !settledOk ? buildUnresolvedLog(isForcedKill || abnormalExit) : ''
+      let writeErrNote = ''
+      let writeFailed = false
+      if (unresolvedLog.length > 0) {
+        try {
+          fs.writeFileSync(path.join(takeDir, 'unresolved.log'), unresolvedLog)
+        } catch (we) {
+          writeFailed = true
+          const commitSummary = [...primaryHashLines.slice(0, 8), ...primaryPhraseLines.slice(0, 4), ...secondaryCommitLines.slice(0, 4)].join(' ; ')
+          writeErrNote = ` [unresolved.log write failed (${we.code || we.message}); commit: ${commitSummary}]`
+          try { process.stderr.write(`[volume-takers] RECOVERY WRITE FAILED (${takeDir}): ${we.code || we.message} | ${commitSummary}\n`) } catch {}
+        }
+      }
+      cleanupDir(settledOk, writeFailed)
+      const preservedDir = fs.existsSync(takeDir) ? takeDir : null
+      if (settledOk) return resolve(j)
+      const baseMsg = ((j.error || (j.settled === true && (abnormalExit || code !== 0) ? `abnormal exit (code ${code ?? 'null'}, sig ${sig ?? 'none'}) after settled output` : null)) || (timedOut
+        ? `timeout after ${Math.round(timeoutMs / 1000)}s${tail ? ': ' + tail : ''}`
+        : (tail ? `no result (exit ${code ?? sig}): ${tail}` : `no result (exit ${code ?? sig})`))) + writeErrNote
+      const err = new Error(baseMsg)
+      err.offer = j.offer || null
+      err.stateFile = j.state_file || null
+      err.exitCode = code
+      err.flockBusy = false
+      err.committed = primaryHashLines.length > 0 || primaryPhraseLines.length > 0 || secondaryCommitLines.length > 0 || j.settled === true || abnormalExit
+      err.takeDir = preservedDir
+      reject(err)
+    }
+    // detached: true places the crosser and any seqob-cli children in their own process group so
+    // timeout escalation terminates the entire subtree before locks are released. When lockFd is
+    // supplied, passing it on stdio[3] ensures BOTH Node and the detached crosser share the locked
+    // open file description, so the kernel flock stays held even if Node itself crashes or exits.
+    let p
+    try {
+      const stdio = lockFd != null ? ['ignore', 'pipe', 'pipe', lockFd] : ['ignore', 'pipe', 'pipe']
+      p = spawn(bin, args, { stdio, detached: true })
+    } catch (err) {
+      cleanupDir(false)
+      return reject(err)
+    }
+    const waitStream = (s) => !s || s.destroyed || s.readableEnded
+      ? Promise.resolve()
+      : new Promise((r) => { s.once('end', r); s.once('close', r); s.once('error', r) })
+    streamsDone = Promise.all([waitStream(p.stdout), waitStream(p.stderr)])
+    const kill = setTimeout(() => {
+      timedOut = true
+      signalGroup('SIGTERM')
+      killHard = setTimeout(() => {
+        signalGroup('SIGKILL')
+        finishAfterGroupGone(null, 'SIGKILL')
+      }, killGraceMs)
+    }, timeoutMs)
+    // Register error/close handlers BEFORE attaching stream listeners so EMFILE/ENFILE spawns
+    // with null stdio streams never throw an uncaught exception or leak takeDir.
+    p.on('error', (err) => {
+      // Only treat as terminal if the child never spawned; errors emitted during kill() on a
+      // live child must wait for 'close' so locks are never released while the process still runs.
+      if (spawned || finished || terminating) return
+      finished = true
+      clearTimers()
+      cleanupDir(false)
+      reject(new Error(`spawn ${bin}: ${err.message}`))
+    })
+    p.on('spawn', () => {
+      spawned = true
+      if (p.pid != null) activeChildGroups.add(p.pid)
+    })
+    p.on('close', (code, sig) => {
+      finishAfterGroupGone(code, sig)
+    })
+    p.stdout?.on('error', () => { streamErrored = true })
+    p.stderr?.on('error', () => { streamErrored = true })
+    p.stdout?.on('data', appendStdout)
+    p.stderr?.on('data', appendStderr)
+  })
+}
+
+export function openValidatedLockFd (lockPath) {
+  if (!lockPath) throw new Error('wallet_lock path must be configured')
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true })
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0)
+  let fd
+  try {
+    fd = fs.openSync(lockPath, openFlags)
+  } catch (e) {
+    if (e?.code !== 'ENOENT') throw e
+    try {
+      fd = fs.openSync(lockPath, openFlags | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o644)
+      try { fs.fchmodSync(fd, 0o644) } catch {}
+    } catch (e2) {
+      if (e2?.code !== 'EEXIST') throw e2
+      fd = fs.openSync(lockPath, openFlags)
+    }
+  }
+  try {
+    if (!fs.fstatSync(fd).isFile()) throw new Error(`wallet_lock ${lockPath} is not a regular file`)
+    return fd
+  } catch (e) {
+    try { fs.closeSync(fd) } catch {}
+    throw e
+  }
+}
+
+export function extractFlagValue (args, flag) {
+  if (!Array.isArray(args)) return null
+  const eqPrefix = `${flag}=`
+  let val = null
+  for (let i = 0; i < args.length; i++) {
+    const a = String(args[i])
+    if (a === flag && i + 1 < args.length) { val = String(args[i + 1]); i++ }
+    else if (a.startsWith(eqPrefix)) val = a.slice(eqPrefix.length)
+  }
+  return val && val.trim() ? val.trim() : null
+}
+
+export function hasLiveWalletSpender (wallet, procRoot = '/proc') {
+  if (!wallet) return true
+  let entries
+  // Fail closed if /proc cannot be enumerated or any existing process cannot be inspected.
+  try { entries = fs.readdirSync(procRoot) } catch { return true }
+  const me = String(process.pid)
+  for (const ent of entries) {
+    if (!/^\d+$/.test(ent) || ent === me) continue
+    const pidDir = path.join(procRoot, ent)
+    let stat, raw
+    try {
+      stat = fs.readFileSync(path.join(pidDir, 'stat'), 'utf8')
+      const rp = stat.lastIndexOf(')')
+      if (rp < 0) return true
+      const state = stat.slice(rp + 2).split(' ', 1)[0]
+      if (state === 'Z' || state === 'X') continue
+      raw = fs.readFileSync(path.join(pidDir, 'cmdline'))
+    } catch (e) {
+      if (e?.code === 'ENOENT' || e?.code === 'ESRCH') continue
+      // Any permission/IO error (EACCES, EMFILE, etc.) fails closed identically to Python.
+      return true
+    }
+    const argv = raw.toString('utf8').split('\0').filter(Boolean)
+    if (!argv.length) continue
+    const prog = path.basename(argv[0])
+    if (extractFlagValue(argv, '-seq-wallet') !== wallet) continue
+    if (prog === 'seqob-cli' && argv.includes('covfill')) return true
+  }
+  return false
+}
+
+export function acquireWalletLock (lockPath, waitSeconds = 15) {
+  // Open and validate the inode ONCE (O_NOFOLLOW | O_NONBLOCK + fstat isFile), then acquire
+  // LOCK_EX directly on that open file description via `flock -x 3` (never reopening lockPath).
+  // Node keeps `fd` open until the caller invokes release() AFTER ensureGroupDead() confirms
+  // every descendant has exited, guaranteeing the kernel lock outlives the whole process tree
+  // and cleanly separating lock-acquisition exit 75 from child command exit codes.
+  const fd = openValidatedLockFd(lockPath)
+  return new Promise((resolve, reject) => {
+    let done = false
+    const release = () => { try { fs.closeSync(fd) } catch {} }
+    let proc
+    try {
+      proc = spawn('flock', ['-x', '-w', String(waitSeconds), '-E', '75', '3'], {
+        stdio: ['ignore', 'ignore', 'ignore', fd],
+      })
+    } catch (e) {
+      release()
+      return reject(e)
+    }
+    activeLockWaiters.add(proc)
+    proc.on('error', (e) => {
+      activeLockWaiters.delete(proc)
+      if (done) return
+      done = true
+      release()
+      reject(new Error(`flock acquire: ${e.message}`))
+    })
+    proc.on('close', (code, sig) => {
+      activeLockWaiters.delete(proc)
+      if (done) return
+      done = true
+      if (code === 0) return resolve({ fd, release })
+      release()
+      const err = new Error(code === 75 ? `wallet lock busy (${lockPath})` : `flock acquire failed (exit ${code ?? sig})`)
+      err.exitCode = code
+      err.flockBusy = code === 75
+      reject(err)
+    })
+  })
+}
+
+export async function drainInFlight ({ getCount, drainMs = 20000, pollMs = 50, onForceTerm, onForceKill, killWaitMs = 2000, postKillWaitMs = 2000 }) {
+  const deadline = Date.now() + Math.max(0, drainMs)
+  while (getCount() > 0 && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, pollMs))
+  }
+  if (getCount() <= 0) return { drained: true, forced: false }
+  if (onForceTerm) onForceTerm()
+  const killDeadline = Date.now() + Math.max(0, killWaitMs)
+  while (getCount() > 0 && Date.now() < killDeadline) {
+    await new Promise((r) => setTimeout(r, pollMs))
+  }
+  if (getCount() > 0 && onForceKill) {
+    onForceKill()
+    // Wait for child close/group-gone bookkeeping & takeDir cleanup after SIGKILL.
+    const postDeadline = Date.now() + Math.max(0, postKillWaitMs)
+    while (getCount() > 0 && Date.now() < postDeadline) {
+      await new Promise((r) => setTimeout(r, pollMs))
+    }
+  }
+  return { drained: getCount() <= 0, forced: true }
+}
+
+const isMain = (() => {
+  if (!process.argv[1]) return false
+  try { return import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href } catch {
+    return import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href
+  }
+})()
+
+async function runCli () {
 const arg = (n) => { const i = process.argv.indexOf(n); return i > 0 ? process.argv[i + 1] : null }
 const cfg = JSON.parse(fs.readFileSync(arg('--config'), 'utf8'))
 const DRY = process.argv.includes('--dry-run')
@@ -78,18 +796,43 @@ for (const [label, b] of [['size_usd', SIZE], ...Object.entries(cfg.rail_size_us
 const activeRails = () => RAILS.filter((r) => (MIX[r] || 0) > 0 && railMultOf(r) > 0 && (r !== 'tree' || wallets.length || DRY) && PAIRS.some((p) => p.rails.includes(r)))
 
 // ---- the price feed
-let feed = {}, lastMid = {}
+let feed = {}, prevMid = {}, currMid = {}
 const px = (t) => { const a = ASSETS[t]; const v = feed[a.feed] ?? feed[t]; const n = Number(v && typeof v === 'object' ? v.price : v); return n > 0 ? n : null }
-async function readFeed () { try { feed = await (await fetch(cfg.feed, { signal: AbortSignal.timeout(10000) })).json() } catch (e) { log('feed:', e.message) } }
+async function readFeed () {
+  try {
+    feed = await (await fetch(cfg.feed, { signal: AbortSignal.timeout(10000) })).json()
+    for (const pair of PAIRS) {
+      const pb = px(pair.base), pq = px(pair.quote)
+      if (pb && pq) {
+        if (currMid[pair.key] != null) prevMid[pair.key] = currMid[pair.key]
+        currMid[pair.key] = pb / pq
+      }
+    }
+  } catch (e) { log('feed:', e.message) }
+}
 
 // ---- what happened
 const trades = []   // {t, pair, rail, side, usd, ok, ms, err}
 const tradesFile = path.join(STATE, 'trades.jsonl')
-const record = (r) => { trades.push(r); fs.appendFileSync(tradesFile, JSON.stringify(r) + '\n') }
+const record = (r) => { trades.push(r); try { fs.appendFileSync(tradesFile, JSON.stringify(r) + '\n') } catch (e) { log('record:', e.message) } }
 let busySkipped = { tree: 0, pln: 0, onchain: 0 }
 let pausedSkipped = 0   // in-tree trades not made while the operator's finality waited on the anchor
 const inFlight = { tree: 0, pln: 0, onchain: 0 }
-const inFlightPair = new Set()   // `${rail}:${pair.key}` — avoids self-collision on the same top-of-book offer
+let covenantWalletBusy = false
+let probeInFlight = 0
+const inFlightSlot = new Set()      // `${rail}:${pair.key}:${side}` — allows buy & sell in parallel without same-side collision
+const inFlightPayAsset = new Set()  // on-chain pay-asset lock — prevents concurrent UTXO double-selection (txn-mempool-conflict)
+const plnCooldown = createMakerCooldown(now)
+const onchainSlotCooldown = new Map() // `${pair.key}:${side}` -> expiresAt
+const onchainPayAssetCooldown = new Map() // payAsset -> expiresAt (e.g. empty interactive bridged address awaiting recycle)
+const PLN_SETTLE_COOLDOWN_MS = parseNonNegInt(cfg.crosser?.pln_settle_cooldown_ms, 20000, 'crosser.pln_settle_cooldown_ms', { min: 0, max: 600000 })
+const PLN_BUSY_COOLDOWN_MS = parseNonNegInt(cfg.crosser?.pln_busy_cooldown_ms, 90000, 'crosser.pln_busy_cooldown_ms', { min: 0, max: 600000 })
+const PLN_BUSY_RETRIES = parseNonNegInt(cfg.crosser?.pln_busy_retries, 1, 'crosser.pln_busy_retries', { min: 0, max: 3 })
+const PLN_MAX_AVOID = parseNonNegInt(cfg.crosser?.pln_max_avoid, 7, 'crosser.pln_max_avoid', { min: 1, max: 32 })
+const ONCHAIN_SETTLE_COOLDOWN_MS = parseNonNegInt(cfg.crosser?.onchain_settle_cooldown_ms, 3000, 'crosser.onchain_settle_cooldown_ms', { min: 0, max: 600000 })
+const ONCHAIN_BUSY_COOLDOWN_MS = parseNonNegInt(cfg.crosser?.onchain_busy_cooldown_ms, 18000, 'crosser.onchain_busy_cooldown_ms', { min: 0, max: 600000 })
+// Keep drain ceiling comfortably below systemd TimeoutStopSec=45 (leaving headroom for kill waits + summary).
+const SHUTDOWN_DRAIN_MS = parseNonNegInt(cfg.shutdown_drain_ms, 20000, 'shutdown_drain_ms', { min: 0, max: 35000 })
 const pct = (xs, p) => { if (!xs.length) return null; const s = [...xs].sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.floor(p * s.length))] }
 
 // ---- executors
@@ -101,38 +844,57 @@ async function walletTrade (url, pay, receive, amount) {
   if (!j.ok) throw new Error(j.why ? `${j.why}${j.error ? ': ' + j.error : ''}` : (j.error || 'HTTP ' + r.status))
   return j
 }
-let takeSeq = 0
-function crosserTake (pair, side, baseAtoms, families) {
-  return new Promise((resolve, reject) => {
-    const c = cfg.crosser
-    const base = ASSETS[pair.base].id, quote = ASSETS[pair.quote].id
-    // Each concurrent -take gets its own state subdir so parallel runs never race on journal.json.tmp;
-    // the subdir is removed on exit unless a leg left a recovery state file inside it.
-    const takeDir = path.join(c.state_dir, `take-${process.pid}-${++takeSeq}`)
-    fs.mkdirSync(takeDir, { recursive: true })
+const WALLET_LOCK_PATH = cfg.crosser?.wallet_lock || path.join(STATE, 'wallet.lock')
+const BROADCAST_ARCHIVE_PATH = path.join(STATE, 'settled-broadcasts.jsonl')
+async function crosserTake (pair, side, baseAtoms, families, extraAvoid = [], useWalletLock = false) {
+  const c = cfg.crosser
+  const base = ASSETS[pair.base].id, quote = ASSETS[pair.quote].id
+  // Each concurrent -take gets a unique collision-resistant state subdir via mkdtempSync so
+  // parallel runs never race on journal.json.tmp and PID recycling can never reuse a retained dir.
+  fs.mkdirSync(c.state_dir, { recursive: true })
+  const takeDir = fs.mkdtempSync(path.join(c.state_dir, 'take-'))
+  let lock = null
+  let spawnedRun = false
+  try {
+    if (stopping) throw new Error('aborted on shutdown')
     const args = ['-take', `${base}/${quote}`, '-take-side', side, '-take-amount', String(baseAtoms), '-take-families', families,
       '-relays', c.relays.join(','), '-state-dir', takeDir, ...(c.args || [])]
-    if (c.avoid?.length) args.push('-take-avoid', c.avoid.join(','))
+    const avoid = mergeAvoid(c.avoid, extraAvoid)
+    if (avoid.length) args.push('-take-avoid', avoid.join(','))
     const sf = pair.spend_fee && typeof pair.spend_fee === 'object' ? pair.spend_fee[side] : pair.spend_fee
     if (sf != null) { const i = args.indexOf('-spend-fee'); if (i >= 0 && i + 1 < args.length) args[i + 1] = String(sf); else args.push('-spend-fee', String(sf)) }
-    let out = '', errOut = ''
-    const p = spawn(c.bin, args, { stdio: ['ignore', 'pipe', 'pipe'] })
-    p.stdout.on('data', (d) => { out += d })
-    p.stderr.on('data', (d) => { if (errOut.length < 4096) errOut += d })
-    const kill = setTimeout(() => p.kill('SIGTERM'), (c.timeout_seconds || 600) * 1000)
-    p.on('exit', (code, sig) => {
-      clearTimeout(kill)
-      try {
-        const files = fs.readdirSync(takeDir).filter((f) => f !== 'journal.json' && f !== 'journal.json.tmp')
-        if (!files.length) fs.rmSync(takeDir, { recursive: true, force: true })
-      } catch {}
-      const line = out.trim().split('\n').filter((l) => l.startsWith('{')).pop()
-      let j = {}; try { j = JSON.parse(line) } catch {}
-      if (j.settled) return resolve(j)
-      const tail = errOut.trim().split('\n').slice(-2).join(' | ')
-      reject(new Error(j.error || (tail ? `no result (exit ${code ?? sig}): ${tail}` : 'no result')))
+    // Covenant takes spend from the shared volume-taker RPC wallet (both pay asset and fallback fee
+    // asset); hold an exclusive kernel flock on WALLET_LOCK_PATH shared between Node's own OFD and
+    // the detached crosser's inherited fd 3, and verify no orphaned seqob-cli covfill from a prior
+    // double-crash is still active before spawning.
+    if (useWalletLock) {
+      const seqWallet = extractFlagValue(args, '-seq-wallet')
+      if (!seqWallet) throw new Error('covenant take requires -seq-wallet for orphan spender guard')
+      lock = await acquireWalletLock(WALLET_LOCK_PATH, 15)
+      if (hasLiveWalletSpender(seqWallet)) {
+        const err = new Error(`orphaned covfill still active for wallet ${seqWallet}`)
+        err.flockBusy = true
+        throw err
+      }
+    }
+    if (stopping) throw new Error('aborted on shutdown')
+    spawnedRun = true
+    return await runSubprocessTake({
+      bin: c.bin,
+      args,
+      takeDir,
+      timeoutMs: (c.timeout_seconds || 600) * 1000,
+      lockFd: lock ? lock.fd : null,
+      broadcastArchivePath: BROADCAST_ARCHIVE_PATH,
     })
-  })
+  } catch (e) {
+    // Only remove takeDir on pre-spawn setup errors; once runSubprocessTake starts, it owns cleanup
+    // and preserves broadcasts.json, leg state files, and unresolved.log.
+    if (!spawnedRun) { try { fs.rmSync(takeDir, { recursive: true, force: true }) } catch {} }
+    throw e
+  } finally {
+    if (lock) lock.release()
+  }
 }
 
 // A failed take's error as it is kept: the crosser reports a failed command as
@@ -168,7 +930,10 @@ async function trade (pair, rail, side, usd) {
     const atomsOf = (t, p, v) => Math.max(1, Math.round(v / p * 10 ** t.precision))
     let pick = null
     for (const w of idle) {
+      if (w.busy) continue
       const live = (await fetch(w.url + '/balance', { method: 'POST', body: '{}', signal: AbortSignal.timeout(30000) }).then((r) => r.json()).catch(() => ({}))).live || {}
+      if (pick && pick.w.busy) pick = null
+      if (w.busy) continue
       const has = (t) => Number(BigInt(live[t.id] || 0)) / 10 ** t.precision
       for (const s of [side, side === 'buy' ? 'sell' : 'buy']) {
         const [payT, payPx] = legs[s]
@@ -178,7 +943,8 @@ async function trade (pair, rail, side, usd) {
       }
       if (pick && pick.usd === usd) break
     }
-    if (!pick) throw new Error('no-funds: no idle wallet holds $' + MIN_TREE_USD + ' of ' + pair.base + ' or ' + pair.quote)
+    if (stopping) throw new Error('aborted on shutdown')
+    if (!pick || pick.w.busy) throw new Error('no-funds: no idle wallet holds $' + MIN_TREE_USD + ' of ' + pair.base + ' or ' + pair.quote)
     const [payT, payPx, recvT] = legs[pick.s]
     pick.w.busy = true
     try {
@@ -187,14 +953,44 @@ async function trade (pair, rail, side, usd) {
     } finally { pick.w.busy = false }
   }
   const atoms = Math.max(1, Math.round(usd / pb * 10 ** b.precision))
-  return crosserTake(pair, side, atoms, rail === 'pln' ? 'pureln' : ((pair.onchain_families && typeof pair.onchain_families === 'object' ? pair.onchain_families[side] : pair.onchain_families) || 'covenant,samechain'))
+  if (rail === 'pln') {
+    return runPlnTakeWithRetry({
+      plnKey: `${pair.key}:${side}`,
+      cooldown: plnCooldown,
+      settleCooldownMs: PLN_SETTLE_COOLDOWN_MS,
+      busyCooldownMs: PLN_BUSY_COOLDOWN_MS,
+      maxRetries: PLN_BUSY_RETRIES,
+      maxAvoid: PLN_MAX_AVOID,
+      takeFn: (avoid) => crosserTake(pair, side, atoms, 'pureln', avoid),
+      isStopping: () => stopping,
+    })
+  }
+  const onchainKey = `${pair.key}:${side}`
+  const famList = onchainFamiliesOf(pair, side)
+  const usesWallet = famList.includes('covenant')
+  try {
+    const r = await crosserTake(pair, side, atoms, famList.join(','), [], usesWallet)
+    if (ONCHAIN_SETTLE_COOLDOWN_MS > 0) onchainSlotCooldown.set(onchainKey, now() + ONCHAIN_SETTLE_COOLDOWN_MS)
+    return r
+  } catch (e) {
+    if (String(e.message || '').includes('total utxo amount does not cover target amount')) {
+      onchainPayAssetCooldown.set(payAssetOf(pair, side), now() + 60000)
+    }
+    if (isOnchainCollisionError(e.message) && ONCHAIN_BUSY_COOLDOWN_MS > 0) {
+      onchainSlotCooldown.set(onchainKey, now() + ONCHAIN_BUSY_COOLDOWN_MS)
+    } else if (ONCHAIN_SETTLE_COOLDOWN_MS > 0) {
+      onchainSlotCooldown.set(onchainKey, now() + ONCHAIN_SETTLE_COOLDOWN_MS)
+    }
+    throw e
+  }
 }
 
+let stopping = false
 // ---- the schedule
 function pickSide (pair) {
   // lean with the feed: after a move up, more buyers (0.65), after a move down, more sellers
-  const m = px(pair.base) / px(pair.quote), was = lastMid[pair.key]; lastMid[pair.key] = m
-  const lean = was ? Math.sign(m - was) * 0.15 : 0
+  const m = currMid[pair.key], was = prevMid[pair.key]
+  const lean = m && was ? Math.sign(m - was) * 0.15 : 0
   return Math.random() < 0.5 + lean ? 'buy' : 'sell'
 }
 const pickUsd = (s) => { const b = normBounds(s); return !b ? NaN : b.max === b.min ? b.min : Math.exp(Math.log(b.min) + Math.random() * Math.log(b.max / b.min)) }
@@ -205,21 +1001,57 @@ const pickUsd = (s) => { const b = normBounds(s); return !b ? NaN : b.max === b.
 const railState = Object.fromEntries(RAILS.map((r) => [r, { step: 0, stepStarted: now(), cleanSince: now(), holdReason: null }]))
 let probeBase = null
 const probes = []
+function onchainFamiliesOf (pair, side) {
+  const raw = (pair.onchain_families && typeof pair.onchain_families === 'object' ? pair.onchain_families[side] : pair.onchain_families) || 'covenant,samechain'
+  return parseFamilies(raw)
+}
 function launch (pair, rail, sizeBounds) {
   // an in-tree trade waits for the operator's finality; Lightning and the chain do not, so they
   // go on at their own share while the anchor holds it (the share of the tree is not moved onto
   // them: each rail keeps the pace the mix gives it)
+  if (stopping) return
   if (rail === 'tree' && chainWait) { pausedSkipped++; return }
-  const pairKey = `${rail}:${pair.key}`
-  if (inFlight[rail] >= (LIMIT[rail] || 1) || inFlightPair.has(pairKey)) { busySkipped[rail]++; return }
-  const side = pickSide(pair), usd = pickUsd(sizeBounds)
+  if (inFlight[rail] >= (LIMIT[rail] || 1)) { busySkipped[rail]++; return }
+  const side = pickSide(pair)
+  const slotKey = slotKeyOf(rail, pair.key, side)
+  const pairSideKey = `${pair.key}:${side}`
+  const payAsset = rail === 'onchain' ? payAssetOf(pair, side) : null
+  const usesCovenantWallet = rail === 'onchain' && onchainFamiliesOf(pair, side).includes('covenant')
+  if (inFlightSlot.has(slotKey)) { busySkipped[rail]++; return }
+  if (rail === 'pln' && (plnCooldown.isSlotCooling(pairSideKey) || plnCooldown.count(pairSideKey) >= PLN_MAX_AVOID)) { busySkipped.pln++; return }
+  if (rail === 'onchain') {
+    if (usesCovenantWallet && covenantWalletBusy) { busySkipped.onchain++; return }
+    if (inFlightPayAsset.has(payAsset)) { busySkipped.onchain++; return }
+    const payUntil = onchainPayAssetCooldown.get(payAsset) || 0
+    if (payUntil > now()) { busySkipped.onchain++; return }
+    if (payUntil) onchainPayAssetCooldown.delete(payAsset)
+    const until = onchainSlotCooldown.get(pairSideKey) || 0
+    if (until > now()) { busySkipped.onchain++; return }
+    if (until) onchainSlotCooldown.delete(pairSideKey)
+  }
+  const usd = pickUsd(sizeBounds)
+  if (!(usd > 0)) return
   inFlight[rail]++
-  inFlightPair.add(pairKey)
+  inFlightSlot.add(slotKey)
+  if (payAsset) inFlightPayAsset.add(payAsset)
+  if (usesCovenantWallet) covenantWalletBusy = true
   const t0 = now()
   trade(pair, rail, side, usd).then(
     (r) => record({ t: t0, pair: pair.key, rail, side: r.side || side, usd: Math.round((r.usd || usd) * 100) / 100, ok: true, ms: now() - t0, family: r.family }),
-    (e) => record({ t: t0, pair: pair.key, rail, side, usd: Math.round(usd * 100) / 100, ok: false, ms: now() - t0, err: errText(e.message) }),
-  ).finally(() => { inFlight[rail]--; inFlightPair.delete(pairKey) })
+    (e) => {
+      // Do not poison rolling success rates or falsely trigger HOLD when a clean service stop
+      // aborts an in-flight trade or when wallet.lock contention times out (flock -E 75).
+      if (stopping) { log(`shutdown-abort ${rail} ${pair.key} ${side}: ${errText(e.message)}${e?.takeDir ? ' (saved ' + e.takeDir + ')' : ''}`); return }
+      if (e?.flockBusy) { busySkipped[rail]++; log(`wallet-lock-busy ${rail} ${pair.key} ${side}`); return }
+      if (e?.takeDir) log(`unresolved-take ${rail} ${pair.key} ${side}: saved ${e.takeDir}`)
+      record({ t: t0, pair: pair.key, rail, side, usd: Math.round(usd * 100) / 100, ok: false, ms: now() - t0, err: errText(e.message) })
+    },
+  ).finally(() => {
+    inFlight[rail]--
+    inFlightSlot.delete(slotKey)
+    if (payAsset) inFlightPayAsset.delete(payAsset)
+    if (usesCovenantWallet) covenantWalletBusy = false
+  })
 }
 
 // ---- the operator's finality (cfg.chain: its /v1/chain): while it waits on the Bitcoin anchor
@@ -298,8 +1130,9 @@ function rampTick () {
   }
 }
 async function probe () {
-  const p = cfg.probe; if (!p) return
+  const p = cfg.probe; if (!p || stopping) return
   if (chainWait) return   // the probe is an in-tree trade
+  probeInFlight++
   const t0 = now()
   try {
     const usd = p.usd || 20, side = probes.length % 2 ? 'sell' : 'buy'
@@ -309,10 +1142,12 @@ async function probe () {
     probes.push({ t: t0, ok: true, ms: now() - t0 })
     if (railState.tree.step === 0 && probeBase == null) probeBase = now() - t0
   } catch (e) { probes.push({ t: t0, ok: false, ms: now() - t0, err: e.message }) }
+  finally { probeInFlight-- }
 }
 
 function summary () {
   const day = now() - 86400e3, hour = now() - 3600e3
+  trimTradesWindow(trades, day, RAILS, 50)
   const per = {}
   for (const x of trades) {
     if (x.t < day) continue
@@ -372,14 +1207,42 @@ log(`volume takers: ${PAIRS.length} pairs, $${cfg.usd_per_day_per_pair.toLocaleS
 
 await readFeed()
 await readChain()
-setInterval(readFeed, 20000)
-setInterval(readChain, 60000)
-setInterval(summary, 60000)
-setInterval(rampTick, 30000)
-if (cfg.probe) { probe(); setInterval(probe, RAMP.probe_seconds * 1000) }
-if (wallets.length && !DRY) setInterval(() => { for (const w of wallets) fetch(w.url + '/advance', { method: 'POST', body: '{}' }).catch(() => {}) }, 60000)
-let stopping = false
-for (const s of ['SIGINT', 'SIGTERM']) process.on(s, () => { stopping = true; summary(); log('stopping: in-flight trades finish on their own'); setTimeout(() => process.exit(0), 2000) })
+const timers = [
+  setInterval(readFeed, 20000),
+  setInterval(readChain, 60000),
+  setInterval(summary, 60000),
+  setInterval(rampTick, 30000),
+]
+if (cfg.probe) { probe(); timers.push(setInterval(probe, RAMP.probe_seconds * 1000)) }
+if (wallets.length && !DRY) timers.push(setInterval(() => { if (!stopping) for (const w of wallets) fetch(w.url + '/advance', { method: 'POST', body: '{}' }).catch(() => {}) }, 60000))
+let shutdownStarted = false
+for (const s of ['SIGINT', 'SIGTERM']) process.on(s, () => {
+  if (shutdownStarted) return
+  shutdownStarted = true
+  stopping = true
+  for (const t of timers) clearInterval(t)
+  const totalInFlight = () => RAILS.reduce((acc, r) => acc + inFlight[r], 0) + probeInFlight
+  log(`stopping (${s}): draining ${totalInFlight()} in-flight trade(s) up to ${Math.round(SHUTDOWN_DRAIN_MS / 1000)}s`)
+  drainInFlight({
+    getCount: () => Math.max(totalInFlight(), activeChildGroups.size),
+    drainMs: SHUTDOWN_DRAIN_MS,
+    onForceTerm: () => {
+      log(`stopping: drain timeout exceeded with ${totalInFlight()} in-flight; terminating remaining crosser groups`)
+      killActiveSubprocesses('SIGTERM')
+    },
+    onForceKill: () => {
+      log('stopping: SIGKILLing stubborn crosser groups')
+      killActiveSubprocesses('SIGKILL')
+    },
+  }).then((res) => {
+    try { summary() } catch (e) { log('summary on shutdown:', e.message) }
+    if (!res?.drained && activeChildGroups.size > 0) {
+      log(`stopping: exiting non-zero with ${activeChildGroups.size} crosser group(s) still active`)
+      process.exit(1)
+    }
+    process.exit(0)
+  })
+})
 const TICK = 250
 while (!stopping) {
   for (const pair of PAIRS) {
@@ -400,3 +1263,6 @@ while (!stopping) {
   }
   await sleep(TICK)
 }
+}
+
+if (isMain) await runCli()

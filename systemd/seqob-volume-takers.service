@@ -11,6 +11,8 @@ WorkingDirectory=/var/lib/volume-takers
 # in the environment, never on a command line.
 EnvironmentFile=/etc/volume-takers/takers.env
 ExecStart=/usr/bin/node /opt/volume-takers/volume-takers.mjs --config /etc/volume-takers/volume-takers.json
+KillMode=mixed
+TimeoutStopSec=45
 Restart=always
 RestartSec=30
 Nice=5

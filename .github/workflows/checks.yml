@@ -36,6 +36,11 @@ jobs:
         run: python3 bin/node-rpc-proxy-hold-test.py
       - name: sub-asset maker wrapper quotes again when its maker ends
         run: python3 -I makers/subasset_requote_test.py
+      - name: volume-takers scheduler and bridged recycler unit tests
+        run: |
+          node --test makers/volume_takers_test.mjs
+          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/w:ro" -w /w node:18.20.8-slim node --test makers/volume_takers_test.mjs
+          python3 -I makers/recycle_bridged_test.py
       - name: the leaf makers' deploy, rehearsed in a container
         run: bin/deploy-leaf-makers.test.sh
       - name: the web wallet's deploy, rehearsed in a container with the box's Node
