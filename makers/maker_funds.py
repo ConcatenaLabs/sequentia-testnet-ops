@@ -1145,6 +1145,10 @@ def onchain_at(node, address, aid, newer_than=None):
                 for u in res["unspents"]:
                     if not isinstance(u, dict):
                         raise RuntimeError("scantxoutset returned non-object unspent entry for %s" % address)
+                    # Opt-in confidential outputs expose assetcommitment/amountcommitment instead of
+                    # explicit asset/amount; skip them rather than letting confidential dust DoS scans.
+                    if "assetcommitment" in u or "amountcommitment" in u:
+                        continue
                     u_asset = u.get("asset")
                     u_amt = u.get("amount")
                     if not isinstance(u_asset, str) or not re.fullmatch(r"[0-9a-f]{64}", u_asset.lower()):
@@ -1161,7 +1165,9 @@ def onchain_at(node, address, aid, newer_than=None):
     r = _SCANS[(node, address)]
     tip = r.get("height", 0)
     return sum(int(round(float(u["amount"]) * NODE_ATOMS)) for u in r.get("unspents", [])
-               if str(u.get("asset", "")).lower() == str(aid).lower() and (newer_than is None or tip - u.get("height", 0) < newer_than))
+               if "asset" in u and "amount" in u
+               and str(u.get("asset", "")).lower() == str(aid).lower()
+               and (newer_than is None or tip - u.get("height", 0) < newer_than))
 
 
 def cmd_leafcfg(a):

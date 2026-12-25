@@ -744,7 +744,13 @@ class CmdRecycleBridgedTest(unittest.TestCase):
             f.write(b"/opt/bin/seqob-cli\x00covfill\x00-seq-wallet\x00other-wallet\x00")
         with self.assertRaises(RuntimeError):
             maker_funds._live_wallet_spenders("other-wallet", proc_root=fake_proc)
-        # Malformed scantxoutset unspent entry (missing asset) must fail closed
+        # Confidential outputs (assetcommitment/amountcommitment) are skipped safely; malformed unspents still fail closed
+        maker_funds._SCANS.clear()
+        with mock.patch.object(maker_funds, "rpc", return_value={"success": True, "bestblock": "00" * 32, "height": 100, "unspents": [
+            {"assetcommitment": "0a" * 33, "amountcommitment": "08" * 33, "height": 99},
+            {"asset": USDC_ID, "amount": 0.02, "height": 99},
+        ]}):
+            self.assertEqual(maker_funds.onchain_at("dexnode", INTERACTIVE_ADDR, USDC_ID), 2_000_000)
         maker_funds._SCANS.clear()
         with mock.patch.object(maker_funds, "rpc", return_value={"success": True, "bestblock": "00" * 32, "unspents": [{"amount": 0.03}]}):
             with self.assertRaises(RuntimeError):
