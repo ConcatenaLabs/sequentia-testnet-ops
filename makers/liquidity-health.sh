@@ -128,9 +128,22 @@ for p in sorted(glob.glob(sys.argv[1] + "/target-*.json")):
 vt_addr=$(python3 -I -c 'import json,sys; print((json.load(open(sys.argv[1])).get("consumers",{}).get("volume-taker-interactive") or {}).get("address",""))' "$TARGETS" 2>/dev/null || true)
 if [ -n "$vt_addr" ]; then
   vt_lock=${HEALTH_VT_LOCK:-/var/lib/volume-takers/state/wallet.lock}
+  vt_key=${HEALTH_VT_KEY:-/etc/volume-takers/volume-taker.key}
   if [ -d "$(dirname "$vt_lock")" ]; then
     tool recycle-bridged --node dexnode --wallet volume-taker --address "$vt_addr" --targets "$TARGETS" --assets "$STATE/assets-leaf.txt" --lock-file "$vt_lock" 2>&1 \
       | grep -vE 'enough$' | while read -r l; do log "bridged-recycle: $l"; done
+    # 3a''''. UTXO consolidation for volume-taker and its interactive address (keeps tb1qh8ascmx...
+    #         far below Esplora's 500 UTXO limit and prevents wallet fragmentation; never mints and
+    #         never pays fees in bridged assets).
+    key_arg=()
+    if [ -r "$vt_key" ]; then
+      key_arg=(--key-file "$vt_key")
+    else
+      key_arg=(--key-file "")
+      log "consolidate-taker: $vt_key not readable; interactive address consolidation skipped"
+    fi
+    tool consolidate-taker --node dexnode --wallet volume-taker --address "$vt_addr" --targets "$TARGETS" --assets "$STATE/assets-leaf.txt" --lock-file "$vt_lock" "${key_arg[@]}" 2>&1 \
+      | grep -vE ' ok$' | while read -r l; do log "consolidate-taker: $l"; done
   else
     log "bridged-recycle: skipped ($(dirname "$vt_lock") not yet provisioned)"
   fi
