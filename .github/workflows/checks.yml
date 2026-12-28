@@ -36,6 +36,8 @@ jobs:
         run: python3 bin/node-rpc-proxy-hold-test.py
       - name: sub-asset maker wrapper quotes again when its maker ends
         run: python3 -I makers/subasset_requote_test.py
+      - name: covenant reclaim matches both guarded and legacy fill leaves
+        run: python3 -I makers/covenant_reclaim_test.py
       - name: volume-takers scheduler and bridged recycler unit tests
         run: |
           node --test makers/volume_takers_test.mjs

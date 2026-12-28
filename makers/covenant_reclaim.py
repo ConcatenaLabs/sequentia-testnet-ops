@@ -34,16 +34,46 @@ import urllib.request
 
 SEQDEX_DIR = os.environ.get('SEQDEX_DIR', '/root/sequentia/seqdex')
 SEQUENTIA_DIR = os.environ.get('SEQUENTIA_DIR', '/root/sequentia/Sequentia')
-sys.path.insert(0, os.path.join(SEQDEX_DIR, 'test', 'regtest'))
-sys.path.insert(0, os.path.join(SEQUENTIA_DIR, 'test', 'functional'))
+# Pre-#244 covenants omit this 4-byte prefix on the FILL leaf:
+# OP_PUSHCURRENTINPUTINDEX (0xcd), OP_INSPECTINPUTISSUANCE (0xcc),
+# OP_0 (0x00), OP_EQUALVERIFY (0x88).
+ISSUANCE_GUARD_PREFIX = bytes.fromhex('cdcc0088')
 
-import seqob_covenant as cov  # noqa: E402
-from test_framework.key import sign_schnorr  # noqa: E402
-from test_framework.messages import (  # noqa: E402
-    COutPoint, CTransaction, CTxIn, CTxInWitness, CTxOut, CTxOutAsset,
-    CTxOutValue, CTxOutWitness, uint256_from_str,
-)
-from test_framework.script import TaprootSignatureHash  # noqa: E402
+_DEPS = None
+
+
+def _deps():
+    global _DEPS
+    if _DEPS is not None:
+        return _DEPS
+    for p in (os.path.join(SEQDEX_DIR, 'test', 'regtest'),
+              os.path.join(SEQUENTIA_DIR, 'test', 'functional')):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+    import seqob_covenant as cov
+    from test_framework.key import sign_schnorr
+    from test_framework.messages import (
+        COutPoint, CTransaction, CTxIn, CTxInWitness, CTxOut, CTxOutAsset,
+        CTxOutValue, CTxOutWitness, uint256_from_str,
+    )
+    from test_framework.script import CScript, TaprootSignatureHash, taproot_construct
+    _DEPS = {
+        'cov': cov,
+        'sign_schnorr': sign_schnorr,
+        'COutPoint': COutPoint,
+        'CTransaction': CTransaction,
+        'CTxIn': CTxIn,
+        'CTxInWitness': CTxInWitness,
+        'CTxOut': CTxOut,
+        'CTxOutAsset': CTxOutAsset,
+        'CTxOutValue': CTxOutValue,
+        'CTxOutWitness': CTxOutWitness,
+        'uint256_from_str': uint256_from_str,
+        'CScript': CScript,
+        'TaprootSignatureHash': TaprootSignatureHash,
+        'taproot_construct': taproot_construct,
+    }
+    return _DEPS
 
 STATEF = '/root/seqob-test/run/covenant-seeder-state.json'
 LOGF = '/root/seqob-test/run/covenant-reclaimed.jsonl'
@@ -88,21 +118,56 @@ def fee_atoms(asset_display):
     return max(1, math.ceil(FEE_REF_ATOMS * 1e8 / rate))
 
 
-def taptree(c):
-    """The order's taproot tree, from the terms it was advertised with (internal byte order)."""
+def toggle_issuance_guard(fill_bytes):
+    """Toggle the seqdex#244 4-byte input-issuance guard prefix on a FILL leaf."""
+    raw = bytes(fill_bytes)
+    if raw.startswith(ISSUANCE_GUARD_PREFIX):
+        return raw[len(ISSUANCE_GUARD_PREFIX):]
+    return ISSUANCE_GUARD_PREFIX + raw
+
+
+def match_taptree(expected_spk_hex, internal_key, primary_tap, primary_fill, refund,
+                  construct_fn, wrap_script=bytes):
+    """Return the taproot tree matching expected_spk_hex, trying both guarded
+    (seqdex#244) and legacy pre-guard FILL leaf scripts so expired orders from
+    before or after a covenant upgrade reclaim cleanly."""
+    if not isinstance(expected_spk_hex, str) or not expected_spk_hex:
+        raise RuntimeError("missing or invalid covenant spkHex")
+    want = expected_spk_hex.lower()
+    primary_spk = bytes(primary_tap.scriptPubKey).hex()
+    if primary_spk == want:
+        return primary_tap, refund
+    alt_fill = wrap_script(toggle_issuance_guard(primary_fill))
+    alt_tap = construct_fn(internal_key, [("fill", alt_fill), ("refund", refund)])
+    alt_spk = bytes(alt_tap.scriptPubKey).hex()
+    if alt_spk == want:
+        return alt_tap, refund
+    raise RuntimeError(
+        f"the rebuilt tree gives {primary_spk[:16]}… (alt {alt_spk[:16]}…), "
+        f"not the covenant's {want[:16]}…"
+    )
+
+
+def taptree(c, expected_spk_hex):
+    """The order's taproot tree, verified against expected_spk_hex (internal byte order)."""
+    d = _deps()
+    cov = d['cov']
+    internal_key = h(c['internal_key'])
     tap, fill, refund = cov.order_taptree(
         h(c['asset_a']), h(c['asset_b']), int(c['rate_num']), int(c['rate_den']),
         h(c['maker_prog']), int(c['min_lot']), int(c['expiry_locktime']), h(c['maker_x']),
-        h(c['internal_key']))
-    return tap, refund
+        internal_key)
+    return match_taptree(
+        expected_spk_hex, internal_key, tap, fill, refund,
+        d['taproot_construct'], wrap_script=d['CScript'])
 
 
 def build_refund(order, payout_sec, genesis, reclaim_spk):
+    d = _deps()
+    cov = d['cov']
     c = order['signedOffer']['covenant']
-    tap, refund = taptree(c)
+    tap, refund = taptree(c, expected_spk_hex=order.get('spkHex'))
     spk = bytes(tap.scriptPubKey)
-    if spk.hex() != order['spkHex']:
-        raise RuntimeError(f"the rebuilt tree gives {spk.hex()[:16]}…, not the covenant's {order['spkHex'][:16]}…")
     txo = rpc('gettxout', [order['covTxid'], order['covVout'], True])
     if not txo:
         return None
@@ -112,20 +177,20 @@ def build_refund(order, payout_sec, genesis, reclaim_spk):
     fee = fee_atoms(asset_display)
     if locked <= fee:
         raise RuntimeError(f'{locked} atoms locked do not cover the {fee}-atom fee')
-    tx = CTransaction()
+    tx = d['CTransaction']()
     tx.nVersion = 2
     tx.nLockTime = int(c['expiry_locktime'])
-    tx.vin.append(CTxIn(COutPoint(int(order['covTxid'], 16), order['covVout']), nSequence=0xfffffffe))
-    tx.vout.append(CTxOut(nValue=CTxOutValue(locked - fee), scriptPubKey=reclaim_spk, nAsset=CTxOutAsset(asset_out)))
-    tx.vout.append(CTxOut(nValue=CTxOutValue(fee), nAsset=CTxOutAsset(asset_out)))
-    spent = [CTxOut(nValue=CTxOutValue(locked), scriptPubKey=spk, nAsset=CTxOutAsset(asset_out))]
+    tx.vin.append(d['CTxIn'](d['COutPoint'](int(order['covTxid'], 16), order['covVout']), nSequence=0xfffffffe))
+    tx.vout.append(d['CTxOut'](nValue=d['CTxOutValue'](locked - fee), scriptPubKey=reclaim_spk, nAsset=d['CTxOutAsset'](asset_out)))
+    tx.vout.append(d['CTxOut'](nValue=d['CTxOutValue'](fee), nAsset=d['CTxOutAsset'](asset_out)))
+    spent = [d['CTxOut'](nValue=d['CTxOutValue'](locked), scriptPubKey=spk, nAsset=d['CTxOutAsset'](asset_out))]
     # The Elements taproot sighash commits to one (empty) witness per input and output.
     while len(tx.wit.vtxinwit) < len(tx.vin):
-        tx.wit.vtxinwit.append(CTxInWitness())
+        tx.wit.vtxinwit.append(d['CTxInWitness']())
     while len(tx.wit.vtxoutwit) < len(tx.vout):
-        tx.wit.vtxoutwit.append(CTxOutWitness())
-    msg = TaprootSignatureHash(tx, spent, 0, genesis, 0, scriptpath=True, script=refund)
-    sig = sign_schnorr(payout_sec, msg)
+        tx.wit.vtxoutwit.append(d['CTxOutWitness']())
+    msg = d['TaprootSignatureHash'](tx, spent, 0, genesis, 0, scriptpath=True, script=refund)
+    sig = d['sign_schnorr'](payout_sec, msg)
     tx.wit.vtxinwit[0].scriptWitness.stack = cov.refund_witness(tap, refund, sig)
     return tx, locked, fee, asset_display
 
@@ -136,6 +201,7 @@ def main():
     ap.add_argument('--state', default=STATEF)
     args = ap.parse_args()
 
+    d = _deps()
     state = json.load(open(args.state))
     expired = state.get('expired', [])
     if not expired:
@@ -143,7 +209,7 @@ def main():
         return
     payout_sec = h(json.load(open(KEYSF))['payoutPriv'])
     tip = rpc('getblockcount')
-    genesis = uint256_from_str(h(rpc('getblockhash', [0]))[::-1])
+    genesis = d['uint256_from_str'](h(rpc('getblockhash', [0]))[::-1])
     keep, done = [], []
     for o in expired:
         key = f"{o['levelKey']} {o['covTxid'][:12]}:{o['covVout']}"
