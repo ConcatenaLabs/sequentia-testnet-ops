@@ -1,0 +1,42 @@
+# Rotate the SeqLN asset-node logs written via `log-file=` in their configs
+# (`seqob-ln-asset`, `seqob-ln-asset-b`, and the hosted `lsp-b5b1` nodes under
+# `/root/sequentia/lsp/prov`). Each `lightningd` process keeps its log file open
+# in append mode, so rotation copies and truncates in place (`copytruncate`)
+# without restarting the daemon or interrupting live channels (lines written
+# during the copy-to-truncate window may be missed). Compression runs
+# immediately because the rotated `.1` copy is no longer written to.
+# Before installing on a host with multi-gigabyte pre-existing logs, verify
+# free disk space (`df -h`) or truncate oversized old debug logs first so the
+# initial `copytruncate` copy cannot exhaust disk space.
+/root/sequentia/lsp/ln-asset/lightningd.log {
+    daily
+    rotate 7
+    maxsize 50M
+    compress
+    missingok
+    notifempty
+    copytruncate
+    su root root
+}
+
+/var/lib/volume-takers/ln/ln-asset-b/lightningd.log {
+    daily
+    rotate 7
+    maxsize 50M
+    compress
+    missingok
+    notifempty
+    copytruncate
+    su takers takers
+}
+
+/root/sequentia/lsp/prov/node-*/lightningd.log {
+    weekly
+    rotate 4
+    maxsize 50M
+    compress
+    missingok
+    notifempty
+    copytruncate
+    su root root
+}

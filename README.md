@@ -33,7 +33,7 @@ put it in place and keep copies of it.
 | `postgres/arca.conf` | PostgreSQL's settings for the Arca operator's database: durability on, and every commit waits until the WAL receiver has it. |
 | `backup/` | A script, a service and a timer that keep dated copies of the host configuration under `/var/backups/box`, four times a day, sixty deep; the Arca operator's daily PostgreSQL base backup; and the user timers that pull the bridge state and the Arca backups off the box. |
 | `journald/90-sequentia-retention.conf` | The journal's size cap, and so how far back every unit's log reaches. See "Log rotation". |
-| `logrotate/` | Rotation for the logs services append to. `bridges` covers the bridge services (`compagesd`, `compages-watch`, `compages-reserves`, `sbtc-bridge`): weekly or at 20 MB, twelve kept, compressed. `seqob-makers` covers every maker log under `/root/seqob-test/run`: at 20 MB, two kept, compressed. `bitcoin-ark` covers the Bitcoin ark's Bitcoin Core and Lightning logs under `/var/log/bitcoin-ark`: daily or at 50 MB, seven kept. `box-load` covers the load history: weekly, eight kept. |
+| `logrotate/` | Rotation for the logs services append to. `bridges` covers the bridge services (`compagesd`, `compages-watch`, `compages-reserves`, `sbtc-bridge`): weekly or at 20 MB, twelve kept, compressed. `seqob-makers` covers every maker log under `/root/seqob-test/run`: at 20 MB, two kept, compressed. `seqob-ln` covers the SeqLN asset-node logs written via `log-file=` (`ln-asset`, `ln-asset-b`, and hosted `prov/node-*`): daily, seven kept (weekly, four kept for hosted nodes), all also rotated at the daily check when over 50 MB, compressed immediately. `bitcoin-ark` covers the Bitcoin ark's Bitcoin Core and Lightning logs under `/var/log/bitcoin-ark`: daily or at 50 MB, seven kept. `box-load` covers the load history: weekly, eight kept. |
 | `systemd/` | The units of the bridge services on the box (`compagesd`, `compages-watch`, `sbtc-bridge`, and the `compages-reserves` snapshot timer) of the makers below (`seqob-pureln-fleet`, `seqob-conf-maker`, `seqob-samechain-fleet`, the `seqob-liquidity-health` timer, `seqob-mixed-gold-eurx-buyer-side`, `seqob-mixed-gold-eurx-seller-side`, `seqob-xmakers`, the four `seqob-submarine-*`, `seqob-subasset-maker`, `seqob-subasset-sell-maker-usdx`), of the order crosser and the covenant settler (`seqob-crosser`, `seqob-settler`; these two, `lsp-b5b1` and `seqob-volume-takers` each have a `memory.conf` drop-in: see "The takers' memory limits"), of the volume takers and their Lightning nodes (`seqob-volume-takers`, `seqob-ln-asset-b`, `seqob-ln-btc-taker`, as the `takers` user), of the other Bitcoin-side Lightning node (`seqob-ln-btc-maker`), of the Arca operator (`arca-signer`, `arcad`, `arca-pg-wal`, `arca-pg-basebackup`, its second watchtower `arca-watchtower-second`, and its Lightning node `arca-ln`, with `arcad.service.d/bitcoin-ark.conf` where the Bitcoin ark runs), of the node JSON-RPC for browser wallets (`node-rpc-proxy`), of the Bitcoin ark (`bitcoin-ark-bitcoind`, `bitcoin-ark-cln`, `bitcoin-ark-captaind`, `bitcoin-ark-watchmand`), of the oracle-bond watcher (`sequentia-oracle-watcher`, which slashes an oracle's bond on two prices for one pair and time and can see no oracle key), of the status page's checker (`gatus`), and of the web wallet's backend (`lsp-b5b1`, whose hosted Lightning nodes run in `seqln-hosted.slice` and outlive its restarts); none holds a credential, each service reads its own mode-600 config. |
 | `bitcoin-ark/` | The Bitcoin ark's configuration templates (Bitcoin Core, the Lightning gateway, Bark's server and watchman), its fee proxy (`fee-proxy.py`) with the test that runs it against a stand-in node (`fee-proxy.test.py`), and the patches its server, its Bark client and its hold plugin carry. |
 | `makers/` | The scripts that keep SeqOB makers running on the box: `pureln-fleet.sh` (pure-Lightning makers), `supervise-conf.sh` (confidential makers), `samechain-fleet.sh` (interactive same-chain makers), `mixed-maker.sh` (the two mixed GOLD/EURX makers), `supervise-xmakers.sh` (the cross-chain makers), `subasset-requote.sh` (which reprices a sub-asset or submarine maker from the feed, and starts it again at once when it ends), `covenant_seed_all.mjs` (the on-chain covenant ladder) and `covenant_reclaim.py` (which takes back the coins of its expired orders). Installed in `/root/seqob-test`. `seqob-makers.env.example` names the secrets the shell scripts read; the seeder reads the node's `elements.conf`. |
@@ -534,16 +534,26 @@ every route at once.
 ## Log rotation
 
 ```sh
-install -m 644 logrotate/bridges logrotate/seqob-makers /etc/logrotate.d/
+df -h /                                      # check free space before first copytruncate of large logs
+install -m 644 logrotate/bridges logrotate/seqob-makers logrotate/seqob-ln /etc/logrotate.d/
 logrotate -d /etc/logrotate.d/seqob-makers   # dry run: what it would do
+logrotate -d /etc/logrotate.d/seqob-ln       # dry run: SeqLN asset-node logs
 ```
 
 `compagesd`, `compages-watch`, `compages-reserves` and `sbtc-bridge` append their output to a file
 (`StandardOutput=append:`), which keeps it open, so rotation copies the file
 and truncates it in place (`copytruncate`) rather than moving it. The maker
 supervisors under `/root/seqob-test` append one file per maker to
-`/root/seqob-test/run` with a shell `>>` redirect, which rotates the same way.
-The system's daily logrotate timer applies both; nothing needs restarting.
+`/root/seqob-test/run` with a shell `>>` redirect, and the SeqLN asset nodes
+configured with `log-file=` (`ln-asset`, `ln-asset-b`, and hosted `prov/node-*`)
+keep their files open the same way, so `seqob-ln` rotates them with
+`copytruncate` as well (lines written during the brief copy-to-truncate window
+may be missed). `maxsize 50M` is evaluated when the daily logrotate timer runs
+rather than acting as a hard mid-day cap; before first installing `seqob-ln` on
+a host with multi-gigabyte pre-existing logs, check free disk space (`df -h`)
+and, if needed, archive any wanted tail and run `truncate -s 0` on oversized
+old debug logs so the initial `copytruncate` copy cannot exhaust disk space.
+The system's daily logrotate timer applies them; nothing needs restarting.
 
 Every other service logs to the journal, the Arca operator's units among them
 (`arcad`, `arca-signer`, `arca-ln`, `arca-pg-wal`, the watchtowers), and needs
