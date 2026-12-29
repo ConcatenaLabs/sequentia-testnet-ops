@@ -755,6 +755,148 @@ export async function drainInFlight ({ getCount, drainMs = 20000, pollMs = 50, o
   return { drained: getCount() <= 0, forced: true }
 }
 
+export const TREE_BALANCE_FAST_MS = 4000
+export const TREE_BALANCE_SLOW_MS = 25000
+
+function isBalanceTimeoutError (err) {
+  if (!err || err instanceof SyntaxError) return false
+  if (err.name === 'TimeoutError' || err.name === 'AbortError') return true
+  const code = err.code || err.cause?.code
+  if (code === 'ETIMEDOUT' || code === 'ABORT_ERR' || code === 'UND_ERR_HEADERS_TIMEOUT' || code === 'UND_ERR_BODY_TIMEOUT') return true
+  return false
+}
+
+function isPlainObject (v) {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return false
+  const proto = Object.getPrototypeOf(v)
+  return proto === Object.prototype || proto === null
+}
+
+function parseLiveAtoms (live, assetId) {
+  if (!Object.prototype.hasOwnProperty.call(live, assetId)) return 0n
+  const raw = live[assetId]
+  if (raw === undefined) return 0n
+  if (typeof raw === 'bigint') return raw >= 0n ? raw : null
+  if (typeof raw === 'number') return Number.isSafeInteger(raw) && raw >= 0 ? BigInt(raw) : null
+  if (typeof raw === 'string' && /^\d+$/.test(raw)) return BigInt(raw)
+  return null
+}
+
+// Probes idle tree wallets' `/balance` in parallel so a wallet occupied with background upkeep
+// never stalls selection behind sequential 30s timeouts, atomically claims `pick.w.busy = true`
+// before returning, and distinguishes timeouts/errors/contention from genuine insufficient funds.
+export async function pickTreeWallet ({
+  wallets,
+  pair,
+  side,
+  usd,
+  legs,
+  minUsd = 50,
+  fetchBalance,
+  fastTimeoutMs = TREE_BALANCE_FAST_MS,
+  slowTimeoutMs = TREE_BALANCE_SLOW_MS,
+  isStopping = () => false,
+}) {
+  if (isStopping()) throw new Error('aborted on shutdown')
+  const idle = wallets.filter((x) => !x.busy)
+  if (!idle.length) throw new Error('no idle wallet')
+
+  const selectFrom = (entries) => {
+    let pick = null
+    let evaluatedIdle = 0
+    let hadInvalid = false
+    for (const { w, live } of entries) {
+      if (pick && pick.w.busy) pick = null
+      if (w.busy) continue
+      if (!isPlainObject(live)) {
+        hadInvalid = true
+        continue
+      }
+      let validWallet = true
+      let walletPick = null
+      for (const s of [side, side === 'buy' ? 'sell' : 'buy']) {
+        const [payT, payPx] = legs[s]
+        const atoms = parseLiveAtoms(live, payT.id)
+        if (atoms === null) { validWallet = false; break }
+        const can = (Number(atoms) / 10 ** payT.precision) * payPx * 0.98
+        if (can >= usd) { walletPick = { w, s, usd }; break }
+        if (!walletPick && can >= minUsd) walletPick = { w, s, usd: can }
+      }
+      if (!validWallet) {
+        hadInvalid = true
+        continue
+      }
+      evaluatedIdle++
+      if (walletPick && walletPick.usd === usd) { pick = walletPick; break }
+      if (!pick && walletPick) pick = walletPick
+    }
+    if (pick && pick.w.busy) pick = null
+    return { pick, evaluatedIdle, hadInvalid }
+  }
+
+  const probeAll = async (candidates, timeoutMs) => {
+    const active = candidates.filter((w) => !w.busy)
+    if (!active.length) return { entries: [], timedOut: [], hadTimeout: false, hadError: false }
+    const results = await Promise.allSettled(
+      active.map(async (w) => {
+        const res = await fetchBalance(w, timeoutMs)
+        if (!isPlainObject(res)) throw new Error('invalid balance response')
+        const live = res.live
+        if (!isPlainObject(live)) {
+          throw new Error('missing or invalid live balance map')
+        }
+        return { w, live }
+      }),
+    )
+    const entries = []
+    const timedOut = []
+    let hadTimeout = false
+    let hadError = false
+    for (let i = 0; i < results.length; i++) {
+      const r = results[i]
+      if (r.status === 'fulfilled') {
+        entries.push(r.value)
+      } else if (isBalanceTimeoutError(r.reason)) {
+        hadTimeout = true
+        timedOut.push(active[i])
+      } else {
+        hadError = true
+      }
+    }
+    return { entries, timedOut, hadTimeout, hadError }
+  }
+
+  const fast = await probeAll(idle, fastTimeoutMs)
+  if (isStopping()) throw new Error('aborted on shutdown')
+  let { pick, evaluatedIdle, hadInvalid } = selectFrom(fast.entries)
+  let hadTimeout = fast.hadTimeout
+  let hadError = fast.hadError || hadInvalid
+  if (!pick && fast.timedOut.length > 0 && slowTimeoutMs > fastTimeoutMs) {
+    const slow = await probeAll(fast.timedOut, slowTimeoutMs)
+    if (isStopping()) throw new Error('aborted on shutdown')
+    const slowSel = selectFrom(slow.entries)
+    evaluatedIdle += slowSel.evaluatedIdle
+    pick = slowSel.pick
+    hadTimeout = slow.hadTimeout
+    hadError = hadError || slow.hadError || slowSel.hadInvalid
+  }
+  if (!pick) {
+    if (hadTimeout) {
+      throw new Error('wallet-balance-timeout: idle wallet(s) timed out on /balance for ' + pair.base + '/' + pair.quote)
+    }
+    if (hadError) {
+      throw new Error('wallet-balance-error: idle wallet(s) failed /balance for ' + pair.base + '/' + pair.quote)
+    }
+    if (evaluatedIdle === 0) {
+      throw new Error('no idle wallet')
+    }
+    throw new Error('no-funds: no idle wallet holds $' + minUsd + ' of ' + pair.base + ' or ' + pair.quote)
+  }
+  // Claim synchronously before returning so concurrent trade() calls cannot double-select pick.w.
+  pick.w.busy = true
+  return pick
+}
+
 const isMain = (() => {
   if (!process.argv[1]) return false
   try { return import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href } catch {
@@ -930,33 +1072,28 @@ async function trade (pair, rail, side, usd) {
   if (!pb || !pq) throw new Error('no price in the feed')
   if (DRY) { await sleep(rail === 'pln' ? 200 : rail === 'tree' ? 3000 : 1500); if (Math.random() < (cfg.dry_fail || 0.005)) throw new Error('dry-run failure'); return {} }
   if (rail === 'tree') {
-    const idle = wallets.filter((x) => !x.busy); if (!idle.length) throw new Error('no idle wallet')
     // Each wallet pays with what it holds: random sides drain a wallet of the asset they keep
     // paying (it then answered "no-funds" a third of the time), so the side drawn is taken when a
     // wallet can pay it, else the other side, which trades the wallet back toward balance; with
     // neither, the largest trade one side can pay, at least MIN_TREE_USD.
     const legs = { buy: [q, pq, b], sell: [b, pb, q] }
     const atomsOf = (t, p, v) => Math.max(1, Math.round(v / p * 10 ** t.precision))
-    let pick = null
-    for (const w of idle) {
-      if (w.busy) continue
-      const live = (await fetch(w.url + '/balance', { method: 'POST', body: '{}', signal: AbortSignal.timeout(30000) }).then((r) => r.json()).catch(() => ({}))).live || {}
-      if (pick && pick.w.busy) pick = null
-      if (w.busy) continue
-      const has = (t) => Number(BigInt(live[t.id] || 0)) / 10 ** t.precision
-      for (const s of [side, side === 'buy' ? 'sell' : 'buy']) {
-        const [payT, payPx] = legs[s]
-        const can = has(payT) * payPx * 0.98
-        if (can >= usd) { pick = { w, s, usd }; break }
-        if (!pick && can >= MIN_TREE_USD) pick = { w, s, usd: can }
-      }
-      if (pick && pick.usd === usd) break
-    }
-    if (stopping) throw new Error('aborted on shutdown')
-    if (!pick || pick.w.busy) throw new Error('no-funds: no idle wallet holds $' + MIN_TREE_USD + ' of ' + pair.base + ' or ' + pair.quote)
-    const [payT, payPx, recvT] = legs[pick.s]
-    pick.w.busy = true
+    const pick = await pickTreeWallet({
+      wallets,
+      pair,
+      side,
+      usd,
+      legs,
+      minUsd: MIN_TREE_USD,
+      isStopping: () => stopping,
+      fetchBalance: async (w, timeoutMs) => {
+        const r = await fetch(w.url + '/balance', { method: 'POST', body: '{}', signal: AbortSignal.timeout(timeoutMs) })
+        if (!r.ok) throw new Error('HTTP ' + r.status)
+        return r.json()
+      },
+    })
     try {
+      const [payT, payPx, recvT] = legs[pick.s]
       const r = await walletTrade(pick.w.url, payT.id, recvT.id, atomsOf(payT, payPx, pick.usd))
       return { ...r, side: pick.s, usd: pick.usd }
     } finally { pick.w.busy = false }

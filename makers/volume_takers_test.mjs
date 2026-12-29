@@ -24,6 +24,7 @@ import {
   killActiveSubprocesses,
   drainInFlight,
   trimTradesWindow,
+  pickTreeWallet,
 } from './volume-takers.mjs'
 
 const PUB_A = '02'.padEnd(66, 'a')
@@ -757,4 +758,301 @@ test('trimTradesWindow drops >24h rows while preserving last 50 per rail', () =>
   assert.equal(arr.filter((x) => x.rail === 'tree').length, 50)
   assert.equal(arr.filter((x) => x.rail === 'pln').length, 11)
   assert.equal(arr[0].t, 110)
+})
+
+test('pickTreeWallet probes idle wallets in parallel, retries timed-out wallets, and separates timeout from no-funds', async () => {
+  const pair = { base: 'tSEQ', quote: 'USDX' }
+  const b = { id: 'asset-base', precision: 8 }
+  const q = { id: 'asset-quote', precision: 8 }
+  const legs = { buy: [q, 1, b], sell: [b, 1, q] }
+  const makeTimeoutErr = () => new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+
+  // 1. Slow/failing first wallet does not block fast funded second wallet
+  const w1 = { url: 'http://w1', busy: false }
+  const w2 = { url: 'http://w2', busy: false }
+  const calls = []
+  const pick1 = await pickTreeWallet({
+    wallets: [w1, w2],
+    pair,
+    side: 'buy',
+    usd: 100,
+    legs,
+    minUsd: 50,
+    fastTimeoutMs: 50,
+    slowTimeoutMs: 200,
+    fetchBalance: async (w, ms) => {
+      calls.push([w.url, ms])
+      if (w === w1) throw makeTimeoutErr()
+      return { live: { 'asset-quote': String(200_00000000) } }
+    },
+  })
+  assert.equal(pick1.w, w2)
+  assert.equal(pick1.s, 'buy')
+  assert.equal(pick1.usd, 100)
+  assert.equal(calls.length, 2)
+
+  // 2. Empty fast wallet + timed-out funded wallet retries ONLY the timed-out wallet in slow pass
+  const wEmpty = { url: 'http://empty', busy: false }
+  const wSlow = { url: 'http://slow', busy: false }
+  const calls2 = []
+  const pick2 = await pickTreeWallet({
+    wallets: [wEmpty, wSlow],
+    pair,
+    side: 'buy',
+    usd: 100,
+    legs,
+    minUsd: 50,
+    fastTimeoutMs: 50,
+    slowTimeoutMs: 200,
+    fetchBalance: async (w, ms) => {
+      calls2.push([w.url, ms])
+      if (w === wEmpty) return { live: {} }
+      if (ms === 50) throw makeTimeoutErr()
+      return { live: { 'asset-base': String(150_00000000) } }
+    },
+  })
+  assert.equal(pick2.w, wSlow)
+  assert.equal(pick2.s, 'sell')
+  assert.equal(pick2.usd, 100)
+  assert.deepEqual(calls2, [['http://empty', 50], ['http://slow', 50], ['http://slow', 200]])
+
+  // 3. All wallets timing out reports wallet-balance-timeout (not misleading no-funds)
+  await assert.rejects(
+    pickTreeWallet({
+      wallets: [{ url: 'http://down', busy: false }],
+      pair,
+      side: 'buy',
+      usd: 100,
+      legs,
+      minUsd: 50,
+      fastTimeoutMs: 20,
+      slowTimeoutMs: 40,
+      fetchBalance: async () => { throw makeTimeoutErr() },
+    }),
+    /wallet-balance-timeout/,
+  )
+
+  // 4. Responsive wallets with insufficient funds still report no-funds
+  await assert.rejects(
+    pickTreeWallet({
+      wallets: [{ url: 'http://broke', busy: false }],
+      pair,
+      side: 'buy',
+      usd: 100,
+      legs,
+      minUsd: 50,
+      fastTimeoutMs: 20,
+      slowTimeoutMs: 40,
+      fetchBalance: async () => ({ live: { 'asset-quote': String(10_00000000) } }),
+    }),
+    /no-funds: no idle wallet holds \$50/,
+  )
+
+  // 5. Wallet turning busy mid-probe throws exact 'no idle wallet' (not misleading no-funds)
+  const wRace = { url: 'http://race', busy: false }
+  await assert.rejects(
+    pickTreeWallet({
+      wallets: [wRace],
+      pair,
+      side: 'buy',
+      usd: 100,
+      legs,
+      minUsd: 50,
+      fastTimeoutMs: 20,
+      slowTimeoutMs: 40,
+      fetchBalance: async () => {
+        wRace.busy = true
+        return { live: { 'asset-quote': String(500_00000000) } }
+      },
+    }),
+    { message: 'no idle wallet' },
+  )
+
+  // 6. Concurrent pickTreeWallet calls atomically claim distinct wallets without double-assignment
+  const cw1 = { url: 'http://cw1', busy: false }
+  const cw2 = { url: 'http://cw2', busy: false }
+  const [cp1, cp2] = await Promise.all([
+    pickTreeWallet({
+      wallets: [cw1, cw2],
+      pair,
+      side: 'buy',
+      usd: 100,
+      legs,
+      minUsd: 50,
+      fastTimeoutMs: 50,
+      slowTimeoutMs: 100,
+      fetchBalance: async () => ({ live: { 'asset-quote': String(500_00000000) } }),
+    }),
+    pickTreeWallet({
+      wallets: [cw1, cw2],
+      pair,
+      side: 'buy',
+      usd: 100,
+      legs,
+      minUsd: 50,
+      fastTimeoutMs: 50,
+      slowTimeoutMs: 100,
+      fetchBalance: async () => ({ live: { 'asset-quote': String(500_00000000) } }),
+    }),
+  ])
+  assert.notEqual(cp1.w, cp2.w)
+  assert.equal(cw1.busy, true)
+  assert.equal(cw2.busy, true)
+
+  // Single wallet under concurrent picks: exactly one wins, second gets exact 'no idle wallet'
+  const sw1 = { url: 'http://sw1', busy: false }
+  const singleRes = await Promise.allSettled([
+    pickTreeWallet({
+      wallets: [sw1],
+      pair,
+      side: 'buy',
+      usd: 100,
+      legs,
+      minUsd: 50,
+      fastTimeoutMs: 50,
+      slowTimeoutMs: 100,
+      fetchBalance: async () => ({ live: { 'asset-quote': String(500_00000000) } }),
+    }),
+    pickTreeWallet({
+      wallets: [sw1],
+      pair,
+      side: 'buy',
+      usd: 100,
+      legs,
+      minUsd: 50,
+      fastTimeoutMs: 50,
+      slowTimeoutMs: 100,
+      fetchBalance: async () => ({ live: { 'asset-quote': String(500_00000000) } }),
+    }),
+  ])
+  assert.equal(singleRes.filter((r) => r.status === 'fulfilled').length, 1)
+  assert.equal(singleRes.filter((r) => r.status === 'rejected').length, 1)
+  assert.equal(singleRes.find((r) => r.status === 'rejected').reason.message, 'no idle wallet')
+
+  // 7. Malformed balance on w1 is isolated when w2 is funded, and surfaces wallet-balance-error when no wallet succeeds
+  const wm1 = { url: 'http://bad-bal', busy: false }
+  const wm2 = { url: 'http://good-bal', busy: false }
+  const pickGood = await pickTreeWallet({
+    wallets: [wm1, wm2],
+    pair,
+    side: 'buy',
+    usd: 100,
+    legs,
+    minUsd: 50,
+    fastTimeoutMs: 50,
+    slowTimeoutMs: 100,
+    fetchBalance: async (w) => (w === wm1
+      ? { live: { 'asset-quote': 'not-a-number' } }
+      : { live: { 'asset-quote': String(200_00000000) } }),
+  })
+  assert.equal(pickGood.w, wm2)
+  assert.equal(wm2.busy, true)
+
+  await assert.rejects(
+    pickTreeWallet({
+      wallets: [{ url: 'http://bad-only', busy: false }],
+      pair,
+      side: 'buy',
+      usd: 100,
+      legs,
+      minUsd: 50,
+      fastTimeoutMs: 20,
+      slowTimeoutMs: 40,
+      fetchBalance: async () => ({ live: { 'asset-quote': 'not-a-number' } }),
+    }),
+    /wallet-balance-error/,
+  )
+
+  await assert.rejects(
+    pickTreeWallet({
+      wallets: [{ url: 'http://null-atom', busy: false }],
+      pair,
+      side: 'buy',
+      usd: 100,
+      legs,
+      minUsd: 50,
+      fastTimeoutMs: 20,
+      slowTimeoutMs: 40,
+      fetchBalance: async () => ({ live: { 'asset-quote': null } }),
+    }),
+    /wallet-balance-error/,
+  )
+
+  await assert.rejects(
+    pickTreeWallet({
+      wallets: [{ url: 'http://non-plain-live', busy: false }],
+      pair,
+      side: 'buy',
+      usd: 100,
+      legs,
+      minUsd: 50,
+      fastTimeoutMs: 20,
+      slowTimeoutMs: 40,
+      fetchBalance: async () => ({ live: new Map() }),
+    }),
+    /wallet-balance-error/,
+  )
+
+  let errCalls = 0
+  await assert.rejects(
+    pickTreeWallet({
+      wallets: [{ url: 'http://empty-ok', busy: false }, { url: 'http://http500', busy: false }],
+      pair,
+      side: 'buy',
+      usd: 100,
+      legs,
+      minUsd: 50,
+      fastTimeoutMs: 20,
+      slowTimeoutMs: 100,
+      fetchBalance: async (w) => {
+        if (w.url === 'http://empty-ok') return { live: {} }
+        errCalls++
+        throw new SyntaxError('Unexpected token "timeout"')
+      },
+    }),
+    /wallet-balance-error/,
+  )
+  assert.equal(errCalls, 1)
+
+  // 8. Empty fast wallet + timed-out wallet in both passes surfaces timeout (not no-funds)
+  await assert.rejects(
+    pickTreeWallet({
+      wallets: [{ url: 'http://e', busy: false }, { url: 'http://t', busy: false }],
+      pair,
+      side: 'buy',
+      usd: 100,
+      legs,
+      minUsd: 50,
+      fastTimeoutMs: 20,
+      slowTimeoutMs: 40,
+      fetchBalance: async (w) => {
+        if (w.url === 'http://e') return { live: {} }
+        throw makeTimeoutErr()
+      },
+    }),
+    /wallet-balance-timeout/,
+  )
+
+  // 9. isStopping() aborts cleanly without claiming any wallet
+  let stopFlag = false
+  const wStop = { url: 'http://stop', busy: false }
+  await assert.rejects(
+    pickTreeWallet({
+      wallets: [wStop],
+      pair,
+      side: 'buy',
+      usd: 100,
+      legs,
+      minUsd: 50,
+      fastTimeoutMs: 20,
+      slowTimeoutMs: 40,
+      isStopping: () => stopFlag,
+      fetchBalance: async () => {
+        stopFlag = true
+        return { live: { 'asset-quote': String(500_00000000) } }
+      },
+    }),
+    /aborted on shutdown/,
+  )
+  assert.equal(wStop.busy, false)
 })
