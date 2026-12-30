@@ -88,6 +88,7 @@ if dry; then export GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1; fi
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/deploy-web-wallet.XXXXXX")
 # The LSP stopped for an export is started again however the script ends.
 lsp_stopped=0
+lsp_export_planned=0
 on_exit() {
   if [ "$lsp_stopped" = 1 ]; then sc start "$UNIT" || printf '  could not start %s again: systemctl start %s\n' "$UNIT" "$UNIT" >&2; fi
   rm -rf "$WORK"
@@ -396,7 +397,7 @@ if may_move "$WALLET" "$w_to"; then
     elif [ ! -e "${names%.json}.sqlite" ]; then
       [ -z "$NAMES" ] || die "NAMES=$NAMES, and there is no SQLite store at ${names%.json}.sqlite"
       say "no SQLite names store at ${names%.json}.sqlite: nothing to export"
-    elif dry; then would "stop $UNIT and write $names from ${names%.json}.sqlite with ${argv[*]} $STORE_JS export, keeping the file it replaces in $KEEP"
+    elif dry; then lsp_export_planned=1; would "stop $UNIT and write $names from ${names%.json}.sqlite with ${argv[*]} $STORE_JS export, keeping the file it replaces in $KEEP"
     else
       [ -d "$KEEP" ] || install -d -m 700 "$KEEP"
       if [ -f "$names" ]; then cp -p "$names" "$KEEP/lnaddr-names.$(date -u +%Y%m%dT%H%M%SZ).json"; say "kept the names file it replaces in $KEEP"; fi
@@ -428,6 +429,7 @@ grep -Fxf "$WORK/lsp" "$WORK/changed" > "$WORK/lsp-changed" || true
 read -r latest latest_name <<<"$(newest "$WORK/lsp")"
 why=""
 [ "$lsp_stopped" = 1 ] && why="it was stopped to export its names"
+[ -z "$why" ] && [ "$lsp_export_planned" = 1 ] && why="it would be stopped to export its names"
 [ -z "$why" ] && [ "$unit_installed" = 1 ] && why="its unit was installed in this deploy"
 [ -z "$why" ] && [ -s "$WORK/lsp-changed" ] && why="the deploy changes $(wc -l < "$WORK/lsp-changed") file(s) it loads: $(head -5 "$WORK/lsp-changed" | tr '\n' ' ')"
 [ -z "$why" ] && [ "$latest" -gt "$started" ] && why="it started before $latest_name was written"

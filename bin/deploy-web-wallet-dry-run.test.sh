@@ -48,7 +48,10 @@ cat > "$tmp/systemctl" <<SC
 echo "\$*" >> "$tmp/calls"
 ls -d "\$TMPDIR"/deploy-web-wallet.* >> "$tmp/workdirs" 2>/dev/null
 [ "\$1" = show ] || exit 0
-case "\$3" in ExecStart) echo "{ path=$tmp/unit-node ; argv[]=$tmp/unit-node $W/tooling/lsp/lsp-server.mjs ; }" ;; esac
+case "\$3" in
+  ExecStart) echo "{ path=$tmp/unit-node ; argv[]=$tmp/unit-node $W/tooling/lsp/lsp-server.mjs ; }" ;;
+  ExecMainStartTimestamp) [ -z "\${LSP_STARTED:-}" ] || echo "\$LSP_STARTED" ;;
+esac
 SC
 printf '#!/bin/sh\nexit 0\n' > "$tmp/unit-node"; chmod +x "$tmp/systemctl" "$tmp/unit-node"
 : > "$tmp/prov/lnaddr-names.sqlite"
@@ -132,6 +135,8 @@ git -C "$W" remote set-url origin ../src-web
 dry COMMIT="$WITHOUT" ALLOW_BACK=1 || fail "b: stopped (relative origin)"
 exports && ended || fail "b: does not say it would export the names (relative origin)"
 git -C "$W" remote set-url origin "$tmp/src-web"
+dry LSP_STARTED='2099-01-01 00:00:00 UTC' COMMIT="$WITHOUT" ALLOW_BACK=1 || fail "b: stopped (freshly started LSP)"
+exports && grep -qF "DRY: would restart lsp-b5b1.service: it would be stopped to export its names" "$tmp/log" && ended || fail "b: does not say it would restart the LSP after exporting names"
 
 echo "--- c. a commit that cannot be read"
 NONE=1111111111111111111111111111111111111111
@@ -178,4 +183,4 @@ if dry COMMIT="$MODIFIES" PATH="$tmp/bin-log:$PATH"; then
   [ "$honours" = 1 ] && ended || fail "d: did not finish, or finished for both but not for one"
 else [ "$honours" = 0 ] && refuses "$O" || fail "d: stopped for both but not for one"
 fi
-echo "PASS: deploy-web-wallet.sh, 23 dry runs"
+echo "PASS: deploy-web-wallet.sh, 24 dry runs"
