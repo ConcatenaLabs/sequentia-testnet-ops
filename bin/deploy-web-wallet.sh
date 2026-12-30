@@ -82,7 +82,8 @@ g() { local dir=$1; shift; git -c safe.directory="$dir" -c http.version=HTTP/1.1
 sc() { $SYSTEMCTL "$@"; }
 dry() { [ "$DRY" = 1 ]; }
 # A dry run's git leaves the checkouts' index as it is (status and diff rewrite it otherwise) and
-# fetches no missing object into a partial clone (a git before 2.44 does not know that variable).
+# fetches no missing object into a partial clone (a git that does not know that variable is refused
+# there: stays_partial, below).
 if dry; then export GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1; fi
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/deploy-web-wallet.XXXXXX")
 # The LSP stopped for an export is started again however the script ends.
@@ -98,6 +99,29 @@ if ! dry; then exec 9>"$LOCK"; flock -n 9 || { echo "already running"; exit 0; }
 command -v "$NODE" >/dev/null 2>&1 || NODE=node
 [ -d "$WALLET/.git" ] || die "$WALLET is not a checkout"
 [ -d "$OPS/.git" ] || die "$OPS is not a checkout"
+
+# Whether this git leaves a missing object missing under GIT_NO_LAZY_FETCH=1. Tried, not read from
+# its version: distributions carry the variable in older versions too. In $WORK, a repository lacks
+# a blob its promisor remote has: reading it must fail with the variable, and must succeed without
+# it, or the first failure shows nothing.
+no_lazy_fetch() {
+  local from=$WORK/lazy-from to=$WORK/lazy-to blob
+  git init -q "$from" && git init -q "$to" || return 1
+  git -C "$from" config uploadpack.allowFilter true && git -C "$from" config uploadpack.allowAnySHA1InWant true || return 1
+  blob=$(echo probe | git -C "$from" hash-object -w --stdin) || return 1
+  git -C "$to" config remote.origin.url "$from" && git -C "$to" config remote.origin.promisor true || return 1
+  ! GIT_NO_LAZY_FETCH=1 git -C "$to" cat-file -e "$blob" 2>/dev/null || return 1
+  env -u GIT_NO_LAZY_FETCH git -C "$to" cat-file -e "$blob" 2>/dev/null
+}
+# Stops a dry run when checkout $1 is a partial clone and this git may fetch into it on a read.
+stays_partial() {
+  local rc=0
+  g "$1" config --get-regexp '^(remote\..*\.(promisor|partialclonefilter)|extensions\.partialclone)$' >/dev/null || rc=$?
+  [ "$rc" != 1 ] || return 0                       # 1: no such setting
+  [ "$rc" = 0 ] || die "could not read the git configuration of $1"
+  no_lazy_fetch || die "$1 is a partial clone, and $(git version) is not seen to honour GIT_NO_LAZY_FETCH: reading a missing object could fetch it into the checkout, so a dry run cannot promise to change nothing"
+}
+if dry; then stays_partial "$OPS"; stays_partial "$WALLET"; fi
 
 # The node and the options before its script, one a line, of an ExecStart: from systemd's reading
 # of the unit (`systemctl show -p ExecStart`, drop-ins included), or with $1 from a unit file.
@@ -187,14 +211,18 @@ ops_show() {
 # Whether the web wallet commit the deploy moves to ($w_to) has file $1: from the checkout, or in
 # a dry run that does not have it there, from that commit as peek fetched it. The list of changed
 # files does not say: it names a modified file and a removed one alike. -> 0 when it has it, 1 when
-# it does not; a git that cannot read the commit stops the deploy, and is never taken for "no".
+# it does not; a git that cannot read the commit, or answers anything but that name or nothing,
+# stops the deploy, and is never taken for "no".
 web_has() {
-  local got=''
-  if have "$WALLET" "$w_to"; then g "$WALLET" ls-tree -z --name-only "$w_to" -- "$1"
-  else git -C "$WORK/web-incoming" ls-tree -z --name-only FETCH_HEAD -- "$1"
-  fi > "$WORK/ls-tree" || die "could not read whether web ${w_to:0:10} has $1"
-  IFS= read -r -d '' got < "$WORK/ls-tree" || true
-  [ "$got" = "$1" ]
+  local got
+  got=$(if have "$WALLET" "$w_to"; then g "$WALLET" ls-tree --name-only "$w_to" -- "$1"
+    else git -C "$WORK/web-incoming" ls-tree --name-only FETCH_HEAD -- "$1"
+    fi) || die "could not read whether web ${w_to:0:10} has $1"
+  case "$got" in
+    "$1") return 0 ;;
+    '') return 1 ;;
+    *) die "could not read whether web ${w_to:0:10} has $1: git ls-tree answered '$got'" ;;
+  esac
 }
 
 # Checks that checkout $1 may move to $2; -> 0 when it would move, 1 when it is there already.

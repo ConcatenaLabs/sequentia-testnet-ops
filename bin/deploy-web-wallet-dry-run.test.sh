@@ -8,8 +8,10 @@
 #      (then even when the list of changed files does not name the store), and when the checkout's
 #      origin is a relative path;
 #   c. a commit the origin does not have, an origin that does not answer, and a list of changed
-#      files that cannot be read or is not one, and a git that cannot read the commit's tree: stops,
-#      says why, and says nothing of an export.
+#      files that cannot be read or is not one, and a git that cannot read the commit's tree or
+#      answers something else: stops, says why, and says nothing of an export;
+#   d. a checkout that is a partial clone: stops when git would fetch missing objects into it, and
+#      with the git installed here either does that or finishes.
 # "Changing nothing" includes the checkouts' index, and no temporary directory is left behind.
 # Needs git, node and python3.  bin/deploy-web-wallet-dry-run.test.sh
 set -euo pipefail
@@ -49,13 +51,24 @@ case "\$3" in ExecStart) echo "{ path=$tmp/unit-node ; argv[]=$tmp/unit-node $W/
 SC
 printf '#!/bin/sh\nexit 0\n' > "$tmp/unit-node"; chmod +x "$tmp/systemctl" "$tmp/unit-node"
 : > "$tmp/prov/lnaddr-names.sqlite"
-# A git that fails to read one path of a tree, as on a damaged object, and is the real one otherwise.
+# A git that fails to read one path of a tree, as on a damaged object (or answers $LS_TREE_SAYS),
+# and is the real one otherwise.
 cat > "$tmp/bin/git" <<SC
 #!/bin/sh
-case " \$* " in *" ls-tree "*" $STORE_JS "*) echo "fatal: not a tree object" >&2; exit 128 ;; esac
+case " \$* " in *" ls-tree "*" $STORE_JS "*)
+  [ -z "\$LS_TREE_SAYS" ] || { echo "\$LS_TREE_SAYS"; exit 0; }
+  echo "fatal: not a tree object" >&2; exit 128 ;; esac
 exec "$(command -v git)" "\$@"
 SC
-chmod +x "$tmp/bin/git"
+# A git that does not know GIT_NO_LAZY_FETCH.
+mkdir "$tmp/bin-lazy"
+cat > "$tmp/bin-lazy/git" <<SC
+#!/bin/sh
+ls -d "\$TMPDIR"/deploy-web-wallet.* >> "$tmp/workdirs" 2>/dev/null
+unset GIT_NO_LAZY_FETCH
+exec "$(command -v git)" "\$@"
+SC
+chmod +x "$tmp/bin/git" "$tmp/bin-lazy/git"
 # Tracked files whose times differ from the index's: a git status that may write the index does.
 touch -d '2001-01-01' "$W/tooling/lsp/lsp-server.mjs" "$O/caddy/Caddyfile"
 
@@ -118,7 +131,8 @@ mv "$tmp/api/compare" "$tmp/api/away"
 stops "c: no list of changes" "could not read what ${MODIFIES:0:10} changes" COMMIT="$MODIFIES"
 mv "$tmp/api/away" "$tmp/api/compare"
 list=$tmp/api/compare/$NOW...$MODIFIES; cp "$list" "$tmp/list"
-for answer in '{}' '[]' '{"files":null}' '{"files":[{"status":"modified"}]}'; do
+for answer in '{}' '[]' '{"files":null}' '{"files":[{"status":"modified"}]}' \
+  '{"files":[{"filename":42}]}' '{"files":[{"filename":null}]}' '{"files":[null]}'; do
   echo "$answer" > "$list"
   stops "c: compare answers $answer" "could not read what ${MODIFIES:0:10} changes" COMMIT="$MODIFIES"
 done
@@ -126,6 +140,25 @@ cp "$tmp/list" "$list"
 for c in "$OLD" "$MODIFIES"; do # in the checkout, and not fetched
   stops "c: git cannot read the tree" "could not read whether web ${c:0:10} has $STORE_JS" COMMIT="$c" ALLOW_BACK=1 PATH="$tmp/bin:$PATH"
 done
+stops "c: git answers another name" "could not read whether web ${OLD:0:10} has $STORE_JS" COMMIT="$OLD" ALLOW_BACK=1 LS_TREE_SAYS=other PATH="$tmp/bin:$PATH"
 mv "$tmp/src-web" "$tmp/src-away"
 stops "c: no origin" "could not fetch web ${MODIFIES:0:10} from its origin" COMMIT="$MODIFIES"
-echo "PASS: deploy-web-wallet.sh, 14 dry runs"
+mv "$tmp/src-away" "$tmp/src-web"
+
+echo "--- d. a partial clone"
+# The checkout lacks $MODIFIES and its origin has it, so a git that fetches on a read changes the
+# checkout, which dry() catches.
+absent "$MODIFIES"
+refuses() { grep -qF "STOPPED in step \"start\": $1 is a partial clone" "$tmp/log"; }
+git -C "$W" config remote.origin.promisor true
+if dry COMMIT="$MODIFIES" PATH="$tmp/bin-lazy:$PATH"; then fail "d: did not stop (wallet)"; fi
+refuses "$W" || fail "d: does not say why (wallet)"
+# Not told by git's version: distributions carry GIT_NO_LAZY_FETCH in older ones too.
+if dry COMMIT="$MODIFIES"; then ended || fail "d: did not finish"; echo "    $(git version): reads without fetching"
+else refuses "$W" || fail "d: stopped for another reason"; echo "    $(git version): refused"
+fi
+git -C "$W" config --unset remote.origin.promisor
+git -C "$O" config extensions.partialClone origin
+if dry COMMIT="$MODIFIES" PATH="$tmp/bin-lazy:$PATH"; then fail "d: did not stop (ops)"; fi
+refuses "$O" || fail "d: does not say why (ops)"
+echo "PASS: deploy-web-wallet.sh, 21 dry runs"
