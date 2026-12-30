@@ -102,24 +102,34 @@ command -v "$NODE" >/dev/null 2>&1 || NODE=node
 
 # Whether this git leaves a missing object missing under GIT_NO_LAZY_FETCH=1. Tried, not read from
 # its version: distributions carry the variable in older versions too. In $WORK, a repository lacks
-# a blob its promisor remote has: reading it must fail with the variable, and must succeed without
-# it, or the first failure shows nothing.
+# a blob its promisor remote has: with the variable git must answer that it is missing (exit 1; any
+# other failure, as 128 for a fatal error, says nothing of it), and without it reading must succeed,
+# or the first answer shows nothing.
 no_lazy_fetch() {
-  local from=$WORK/lazy-from to=$WORK/lazy-to blob
+  local from=$WORK/lazy-from to=$WORK/lazy-to blob err rc=0
   git init -q "$from" && git init -q "$to" || return 1
   git -C "$from" config uploadpack.allowFilter true && git -C "$from" config uploadpack.allowAnySHA1InWant true || return 1
   blob=$(echo probe | git -C "$from" hash-object -w --stdin) || return 1
   git -C "$to" config remote.origin.url "$from" && git -C "$to" config remote.origin.promisor true || return 1
-  ! GIT_NO_LAZY_FETCH=1 git -C "$to" cat-file -e "$blob" 2>/dev/null || return 1
+  err=$(GIT_NO_LAZY_FETCH=1 git -C "$to" cat-file -e "$blob" 2>&1) || rc=$?
+  case "$rc" in
+    1) ;;
+    0) return 1 ;;
+    *) printf '  git cat-file -e exited %s, not 1, on a missing object: %s\n' "$rc" "$err" >&2; return 1 ;;
+  esac
   env -u GIT_NO_LAZY_FETCH git -C "$to" cat-file -e "$blob" 2>/dev/null
 }
-# Stops a dry run when checkout $1 is a partial clone and this git may fetch into it on a read.
+# Stops a dry run when checkout $1 is a partial clone and this git may fetch into it on a read. Git
+# is tried once, for the first such checkout: the trial leaves the blob in its repository.
+lazy_checked=''
 stays_partial() {
   local rc=0
   g "$1" config --get-regexp '^(remote\..*\.(promisor|partialclonefilter)|extensions\.partialclone)$' >/dev/null || rc=$?
   [ "$rc" != 1 ] || return 0                       # 1: no such setting
   [ "$rc" = 0 ] || die "could not read the git configuration of $1"
+  [ -z "$lazy_checked" ] || return 0
   no_lazy_fetch || die "$1 is a partial clone, and $(git version) is not seen to honour GIT_NO_LAZY_FETCH: reading a missing object could fetch it into the checkout, so a dry run cannot promise to change nothing"
+  lazy_checked=1
 }
 if dry; then stays_partial "$OPS"; stays_partial "$WALLET"; fi
 

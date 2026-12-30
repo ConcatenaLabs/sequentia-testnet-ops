@@ -10,8 +10,9 @@
 #   c. a commit the origin does not have, an origin that does not answer, and a list of changed
 #      files that cannot be read or is not one, and a git that cannot read the commit's tree or
 #      answers something else: stops, says why, and says nothing of an export;
-#   d. a checkout that is a partial clone: stops when git would fetch missing objects into it, and
-#      with the git installed here either does that or finishes.
+#   d. a checkout that is a partial clone, or both: stops when git would fetch missing objects into
+#      it or fails in a way that does not say, and with the git installed here either stops or
+#      finishes, the same for both checkouts as for one.
 # "Changing nothing" includes the checkouts' index, and no temporary directory is left behind.
 # Needs git, node and python3.  bin/deploy-web-wallet-dry-run.test.sh
 set -euo pipefail
@@ -60,15 +61,23 @@ case " \$* " in *" ls-tree "*" $STORE_JS "*)
   echo "fatal: not a tree object" >&2; exit 128 ;; esac
 exec "$(command -v git)" "\$@"
 SC
-# A git that does not know GIT_NO_LAZY_FETCH.
-mkdir "$tmp/bin-lazy"
-cat > "$tmp/bin-lazy/git" <<SC
+# Gits that note the temporary directory, for runs that may stop before systemctl does: the real one
+# (bin-log), one that does not know GIT_NO_LAZY_FETCH (bin-lazy), and one whose cat-file -e fails
+# under it for another reason than a missing object (bin-fatal).
+logging_git() { # $1 its directory, $2 what it does before the real git
+  mkdir "$tmp/$1"
+  cat > "$tmp/$1/git" <<SC
 #!/bin/sh
 ls -d "\$TMPDIR"/deploy-web-wallet.* >> "$tmp/workdirs" 2>/dev/null
-unset GIT_NO_LAZY_FETCH
+$2
 exec "$(command -v git)" "\$@"
 SC
-chmod +x "$tmp/bin/git" "$tmp/bin-lazy/git"
+  chmod +x "$tmp/$1/git"
+}
+logging_git bin-log ''
+logging_git bin-lazy 'unset GIT_NO_LAZY_FETCH'
+logging_git bin-fatal 'case "$GIT_NO_LAZY_FETCH $*" in "1 "*"cat-file -e "*) echo "fatal: stand-in" >&2; exit 128 ;; esac'
+chmod +x "$tmp/bin/git"
 # Tracked files whose times differ from the index's: a git status that may write the index does.
 touch -d '2001-01-01' "$W/tooling/lsp/lsp-server.mjs" "$O/caddy/Caddyfile"
 
@@ -154,11 +163,19 @@ git -C "$W" config remote.origin.promisor true
 if dry COMMIT="$MODIFIES" PATH="$tmp/bin-lazy:$PATH"; then fail "d: did not stop (wallet)"; fi
 refuses "$W" || fail "d: does not say why (wallet)"
 # Not told by git's version: distributions carry GIT_NO_LAZY_FETCH in older ones too.
-if dry COMMIT="$MODIFIES"; then ended || fail "d: did not finish"; echo "    $(git version): reads without fetching"
-else refuses "$W" || fail "d: stopped for another reason"; echo "    $(git version): refused"
+if dry COMMIT="$MODIFIES" PATH="$tmp/bin-log:$PATH"; then
+  ended || fail "d: did not finish"; honours=1; echo "    $(git version): reads without fetching"
+else refuses "$W" || fail "d: stopped for another reason"; honours=0; echo "    $(git version): refused"
 fi
+if dry COMMIT="$MODIFIES" PATH="$tmp/bin-fatal:$PATH"; then fail "d: did not stop (cat-file exits 128)"; fi
+refuses "$W" && grep -qF 'git cat-file -e exited 128' "$tmp/log" || fail "d: does not say why (cat-file exits 128)"
 git -C "$W" config --unset remote.origin.promisor
 git -C "$O" config extensions.partialClone origin
 if dry COMMIT="$MODIFIES" PATH="$tmp/bin-lazy:$PATH"; then fail "d: did not stop (ops)"; fi
 refuses "$O" || fail "d: does not say why (ops)"
-echo "PASS: deploy-web-wallet.sh, 21 dry runs"
+git -C "$W" config remote.origin.promisor true # both now
+if dry COMMIT="$MODIFIES" PATH="$tmp/bin-log:$PATH"; then
+  [ "$honours" = 1 ] && ended || fail "d: did not finish, or finished for both but not for one"
+else [ "$honours" = 0 ] && refuses "$O" || fail "d: stopped for both but not for one"
+fi
+echo "PASS: deploy-web-wallet.sh, 23 dry runs"
