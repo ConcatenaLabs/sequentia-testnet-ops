@@ -43,9 +43,11 @@
 # Safe to paste again: checkouts already there stay, an installed Caddyfile or unit equal to the
 # repository's is left, and the LSP restarts only for a reason in step 4. DRY=1 reads only: it
 # fetches nothing into the checkouts (it asks the remote what origin/main is) and changes nothing on
-# the box. The incoming ops commit's Caddyfile and unit, which steps 1 and 2 compare and check, it
-# reads from that commit as fetched into its temporary directory when the ops checkout does not
-# have it yet; that directory, removed at the end, is its only write.
+# the box. The incoming ops commit's Caddyfile and unit, which steps 1 and 2 compare and check, and
+# whether the incoming web wallet commit has the names' store (step 3), it reads from those commits
+# as fetched into its temporary directory when the checkouts do not have them yet; that directory,
+# removed at the end, is its only write. A commit the origin does not give stops it: it does not
+# guess what that commit holds.
 # Takes under two minutes. Ends "=== done ===" or "STOPPED in step ...".
 set -Eeuo pipefail
 export LC_ALL=C
@@ -79,9 +81,14 @@ die()  { printf '\nSTOPPED in step "%s": %s\n' "${STEP:-start}" "$*" >&2; exit 1
 g() { local dir=$1; shift; git -c safe.directory="$dir" -c http.version=HTTP/1.1 -C "$dir" "$@"; }
 sc() { $SYSTEMCTL "$@"; }
 dry() { [ "$DRY" = 1 ]; }
-WORK=$(mktemp -d /tmp/deploy-web-wallet.XXXXXX)
+# A dry run's git leaves the checkouts' index as it is (status and diff rewrite it otherwise) and
+# fetches no missing object into a partial clone (a git that does not know that variable is refused
+# there: stays_partial, below).
+if dry; then export GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1; fi
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/deploy-web-wallet.XXXXXX")
 # The LSP stopped for an export is started again however the script ends.
 lsp_stopped=0
+lsp_export_planned=0
 on_exit() {
   if [ "$lsp_stopped" = 1 ]; then sc start "$UNIT" || printf '  could not start %s again: systemctl start %s\n' "$UNIT" "$UNIT" >&2; fi
   rm -rf "$WORK"
@@ -93,6 +100,39 @@ if ! dry; then exec 9>"$LOCK"; flock -n 9 || { echo "already running"; exit 0; }
 command -v "$NODE" >/dev/null 2>&1 || NODE=node
 [ -d "$WALLET/.git" ] || die "$WALLET is not a checkout"
 [ -d "$OPS/.git" ] || die "$OPS is not a checkout"
+
+# Whether this git leaves a missing object missing under GIT_NO_LAZY_FETCH=1. Tried, not read from
+# its version: distributions carry the variable in older versions too. In $WORK, a repository lacks
+# a blob its promisor remote has: with the variable git must answer that it is missing (exit 1; any
+# other failure, as 128 for a fatal error, says nothing of it), and without it reading must succeed,
+# or the first answer shows nothing.
+no_lazy_fetch() {
+  local from=$WORK/lazy-from to=$WORK/lazy-to blob err rc=0
+  git init -q "$from" && git init -q "$to" || return 1
+  git -C "$from" config uploadpack.allowFilter true && git -C "$from" config uploadpack.allowAnySHA1InWant true || return 1
+  blob=$(echo probe | git -C "$from" hash-object -w --stdin) || return 1
+  git -C "$to" config remote.origin.url "$from" && git -C "$to" config remote.origin.promisor true || return 1
+  err=$(GIT_NO_LAZY_FETCH=1 git -C "$to" cat-file -e "$blob" 2>&1) || rc=$?
+  case "$rc" in
+    1) ;;
+    0) return 1 ;;
+    *) printf '  git cat-file -e exited %s, not 1, on a missing object: %s\n' "$rc" "$err" >&2; return 1 ;;
+  esac
+  env -u GIT_NO_LAZY_FETCH git -C "$to" cat-file -e "$blob" 2>/dev/null
+}
+# Stops a dry run when checkout $1 is a partial clone and this git may fetch into it on a read. Git
+# is tried once, for the first such checkout: the trial leaves the blob in its repository.
+lazy_checked=''
+stays_partial() {
+  local rc=0
+  g "$1" config --get-regexp '^(remote\..*\.(promisor|partialclonefilter)|extensions\.partialclone)$' >/dev/null || rc=$?
+  [ "$rc" != 1 ] || return 0                       # 1: no such setting
+  [ "$rc" = 0 ] || die "could not read the git configuration of $1"
+  [ -z "$lazy_checked" ] || return 0
+  no_lazy_fetch || die "$1 is a partial clone, and $(git version) is not seen to honour GIT_NO_LAZY_FETCH: reading a missing object could fetch it into the checkout, so a dry run cannot promise to change nothing"
+  lazy_checked=1
+}
+if dry; then stays_partial "$OPS"; stays_partial "$WALLET"; fi
 
 # The node and the options before its script, one a line, of an ExecStart: from systemd's reading
 # of the unit (`systemctl show -p ExecStart`, drop-ins included), or with $1 from a unit file.
@@ -155,21 +195,45 @@ target() {
   g "$dir" rev-parse --verify --quiet "${want:-origin/main}^{commit}" || die "${want:-origin/main} is not in $dir's fetched history"
 }
 have() { g "$1" cat-file -e "$2^{commit}" 2>/dev/null; }
+# For a dry run, whose checkout $1 may not have commit $2: that one commit, fetched from the
+# checkout's origin into a repository of its own, $WORK/$3-incoming (at FETCH_HEAD), so the checkout
+# stays as it is. $4 is the variable that names the commit. Stops when the origin does not give it.
+peek() {
+  local dir=$1 to=$2 name=$3 var=$4 url
+  local at=$WORK/$name-incoming
+  [ ! -d "$at" ] || return 0
+  url=$(g "$dir" remote get-url origin)
+  # A relative path is relative to the checkout, not to $at. As git reads it, a colon before any
+  # slash is a host or a transport (host:path, https://...), not a path.
+  case "${url%%/*}" in ''|*:*) ;; *) url=$(cd "$dir" && pwd)/$url ;; esac
+  git init -q "$at"
+  if ! git -c http.version=HTTP/1.1 -C "$at" fetch --quiet --depth 1 "$url" "$to" 2>/dev/null; then
+    git -c http.version=HTTP/1.1 -C "$at" fetch --quiet --depth 1 "$url" refs/heads/main || die "could not fetch $name ${to:0:10} from its origin to read it"
+  fi
+  [ "$(git -C "$at" rev-parse FETCH_HEAD)" = "$to" ] || die "could not read $name ${to:0:10} from its origin (give $var as a full commit id, or run again if origin/main just moved)"
+}
 # File $1 of the ops commit the deploy moves to ($o_to): from the ops checkout when it has that
-# commit (a real run has fetched it), else (a dry run) from that one commit fetched from the
-# checkout's origin into a repository of its own in $WORK, so the checkout stays as it is.
+# commit (a real run has fetched it), else (a dry run) from that commit as peek fetches it.
 ops_show() {
   if have "$OPS" "$o_to"; then g "$OPS" show "$o_to:$1"; return; fi
-  local peek=$WORK/ops-incoming url
-  if [ ! -d "$peek" ]; then
-    url=$(g "$OPS" remote get-url origin)
-    git init -q "$peek"
-    if ! git -c http.version=HTTP/1.1 -C "$peek" fetch --quiet --depth 1 "$url" "$o_to" 2>/dev/null; then
-      git -c http.version=HTTP/1.1 -C "$peek" fetch --quiet --depth 1 "$url" refs/heads/main || die "could not fetch ops ${o_to:0:10} from its origin to read it"
-    fi
-    [ "$(git -C "$peek" rev-parse FETCH_HEAD)" = "$o_to" ] || die "could not read ops ${o_to:0:10} from its origin (give OPS_COMMIT as a full commit id, or run again if origin/main just moved)"
-  fi
-  git -C "$peek" show "FETCH_HEAD:$1"
+  peek "$OPS" "$o_to" ops OPS_COMMIT
+  git -C "$WORK/ops-incoming" show "FETCH_HEAD:$1"
+}
+# Whether the web wallet commit the deploy moves to ($w_to) has file $1: from the checkout, or in
+# a dry run that does not have it there, from that commit as peek fetched it. The list of changed
+# files does not say: it names a modified file and a removed one alike. -> 0 when it has it, 1 when
+# it does not; a git that cannot read the commit, or answers anything but that name or nothing,
+# stops the deploy, and is never taken for "no".
+web_has() {
+  local got
+  got=$(if have "$WALLET" "$w_to"; then g "$WALLET" ls-tree --name-only "$w_to" -- "$1"
+    else git -C "$WORK/web-incoming" ls-tree --name-only FETCH_HEAD -- "$1"
+    fi) || die "could not read whether web ${w_to:0:10} has $1"
+  case "$got" in
+    "$1") return 0 ;;
+    '') return 1 ;;
+    *) die "could not read whether web ${w_to:0:10} has $1: git ls-tree answered '$got'" ;;
+  esac
 }
 
 # Checks that checkout $1 may move to $2; -> 0 when it would move, 1 when it is there already.
@@ -225,7 +289,12 @@ changed() {
   python3 - "$GH_API/compare/$1...$2" <<'PY'
 import json, sys, urllib.request
 r = urllib.request.Request(sys.argv[1], headers={"Accept": "application/vnd.github+json", "User-Agent": "deploy-web-wallet"})
-for f in json.load(urllib.request.urlopen(r, timeout=30)).get("files", []): print(f["filename"])
+data = json.load(urllib.request.urlopen(r, timeout=30))
+if not (isinstance(data, dict) and isinstance(data.get("files"), list)):
+    sys.exit("the compare answer has no list of files")
+if not all(isinstance(f, dict) and isinstance(f.get("filename"), str) for f in data["files"]):
+    sys.exit("the compare answer lists a file without a name")
+for f in data["files"]: print(f["filename"])
 PY
 }
 
@@ -316,17 +385,19 @@ fi
 STEP="the web wallet checkout"; step "$STEP"
 w_to=$(target "$WALLET" "$COMMIT")
 if may_move "$WALLET" "$w_to"; then
-  changed "$w_now" "$w_to" > "$WORK/changed"
+  # First, so a commit the origin does not give stops a dry run here, saying so.
+  have "$WALLET" "$w_to" || peek "$WALLET" "$w_to" web COMMIT
+  changed "$w_now" "$w_to" > "$WORK/changed" || die "could not read what ${w_to:0:10} changes from ${w_now:0:10}"
   say "${w_to:0:10} changes $(wc -l < "$WORK/changed") file(s)"
   # Away from the names' SQLite store: its names go to the JSON file the code without it reads.
   STORE_JS=tooling/lsp/lnaddr-store.mjs
-  if [ -e "$WALLET/$STORE_JS" ] && { { have "$WALLET" "$w_to" && ! g "$WALLET" cat-file -e "$w_to:$STORE_JS" 2>/dev/null; } || { ! have "$WALLET" "$w_to" && grep -qx "$STORE_JS" "$WORK/changed"; }; }; then
+  if [ -e "$WALLET/$STORE_JS" ] && ! web_has "$STORE_JS"; then
     names=$(names_store)
     if [ -z "$names" ]; then say "${w_to:0:10} has no names store, and the LSP keeps none on disk: nothing to export"
     elif [ ! -e "${names%.json}.sqlite" ]; then
       [ -z "$NAMES" ] || die "NAMES=$NAMES, and there is no SQLite store at ${names%.json}.sqlite"
       say "no SQLite names store at ${names%.json}.sqlite: nothing to export"
-    elif dry; then would "stop $UNIT and write $names from ${names%.json}.sqlite with ${argv[*]} $STORE_JS export, keeping the file it replaces in $KEEP"
+    elif dry; then lsp_export_planned=1; would "stop $UNIT and write $names from ${names%.json}.sqlite with ${argv[*]} $STORE_JS export, keeping the file it replaces in $KEEP"
     else
       [ -d "$KEEP" ] || install -d -m 700 "$KEEP"
       if [ -f "$names" ]; then cp -p "$names" "$KEEP/lnaddr-names.$(date -u +%Y%m%dT%H%M%SZ).json"; say "kept the names file it replaces in $KEEP"; fi
@@ -358,6 +429,7 @@ grep -Fxf "$WORK/lsp" "$WORK/changed" > "$WORK/lsp-changed" || true
 read -r latest latest_name <<<"$(newest "$WORK/lsp")"
 why=""
 [ "$lsp_stopped" = 1 ] && why="it was stopped to export its names"
+[ -z "$why" ] && [ "$lsp_export_planned" = 1 ] && why="it would be stopped to export its names"
 [ -z "$why" ] && [ "$unit_installed" = 1 ] && why="its unit was installed in this deploy"
 [ -z "$why" ] && [ -s "$WORK/lsp-changed" ] && why="the deploy changes $(wc -l < "$WORK/lsp-changed") file(s) it loads: $(head -5 "$WORK/lsp-changed" | tr '\n' ' ')"
 [ -z "$why" ] && [ "$latest" -gt "$started" ] && why="it started before $latest_name was written"
