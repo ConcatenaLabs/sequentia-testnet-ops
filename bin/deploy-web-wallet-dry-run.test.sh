@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# deploy-web-wallet-dry-run.test.sh: what DRY=1 bin/deploy-web-wallet.sh says of the payment names'
+# export, which only a move to a commit without tooling/lsp/lnaddr-store.mjs needs. Checkouts are
+# cloned from origins made here in a temporary directory; systemctl, the unit's node and GitHub's
+# compare answers (files, through GH_API) are stand-ins. Runs, each changing nothing:
+#   a. forward to a commit not fetched here that modifies the store: no export;
+#   b. back to a commit without the store: the export, whether the checkout has that commit or not
+#      (then even when the list of changed files does not name the store);
+#   c. a commit the origin does not have, an origin that does not answer, and a list of changed
+#      files that cannot be read: stops, says why, and says nothing of an export.
+# Needs git, node and python3.  bin/deploy-web-wallet-dry-run.test.sh
+set -euo pipefail
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+export GIT_CONFIG_GLOBAL=$tmp/gitconfig GIT_CONFIG_NOSYSTEM=1
+git config --global user.email t@example.org; git config --global user.name t; git config --global init.defaultBranch main
+fail() { echo "FAIL: $*"; [ ! -f "$tmp/log" ] || sed 's/^/  | /' "$tmp/log"; exit 1; }
+STORE_JS=tooling/lsp/lnaddr-store.mjs
+W=$tmp/wallet O=$tmp/ops
+mkdir -p "$tmp/src-web/tooling/lsp" "$tmp/src-ops/systemd" "$tmp/src-ops/caddy" "$tmp/proc" "$tmp/api/compare" "$tmp/prov"
+
+cd "$tmp/src-ops"; git init -q
+echo ':80' > caddy/Caddyfile; echo '[Service]' > systemd/lsp-b5b1.service
+git add -A; git commit -qm ops; git clone -q "$tmp/src-ops" "$O"
+
+cd "$tmp/src-web"; git init -q
+commit() { git add -A; git commit -qm "$1"; git rev-parse HEAD; }
+echo 'export {}' > tooling/lsp/lsp-server.mjs; OLD=$(commit "before the store")
+echo 'export const v = 1' > "$STORE_JS"; NOW=$(commit "with the store")
+git clone -q "$tmp/src-web" "$W"; git -C "$W" checkout -q --detach "$NOW"
+# Made after the box's clone, so its checkout has neither.
+echo 'export const v = 2' > "$STORE_JS"; MODIFIES=$(commit "changes the store")
+git checkout -q -b without "$OLD"; echo x > other; WITHOUT=$(commit "never had the store"); git checkout -q main
+
+# GitHub's compare answers: a...b lists what b changes since their merge base.
+echo "{\"files\":[{\"filename\":\"$STORE_JS\",\"status\":\"modified\"}]}" > "$tmp/api/compare/$NOW...$MODIFIES"
+echo '{"files":[{"filename":"other","status":"added"}]}' > "$tmp/api/compare/$NOW...$WITHOUT"
+
+cat > "$tmp/systemctl" <<SC
+#!/bin/sh
+echo "\$*" >> "$tmp/calls"
+[ "\$1" = show ] || exit 0
+case "\$3" in ExecStart) echo "{ path=$tmp/unit-node ; argv[]=$tmp/unit-node $W/tooling/lsp/lsp-server.mjs ; }" ;; esac
+SC
+printf '#!/bin/sh\nexit 0\n' > "$tmp/unit-node"; chmod +x "$tmp/systemctl" "$tmp/unit-node"
+: > "$tmp/prov/lnaddr-names.sqlite"
+
+state() { # everything a dry run must leave as it is
+  local d
+  for d in "$W" "$O"; do
+    git -C "$d" rev-parse HEAD; git -C "$d" for-each-ref; git -C "$d" status --porcelain
+    find "$d/.git/objects" -type f | sort; ls "$d/.git/FETCH_HEAD" 2>/dev/null || true
+  done
+  ls "$tmp/prov"; ls "$tmp/keep" 2>/dev/null || true
+}
+dry() { # VAR=value... ; the run's exit status, its output in $tmp/log
+  local before rc=0
+  before=$(state)
+  env "$@" DRY=1 REQUIRE_ROOT=0 WALLET="$W" OPS="$O" PROV="$tmp/prov" PROC="$tmp/proc" KEEP="$tmp/keep" LOCK="$tmp/lock" \
+    UNIT_LIVE="$O/systemd/lsp-b5b1.service" CADDY_LIVE="$O/caddy/Caddyfile" NAMES="$tmp/prov/lnaddr-names.json" \
+    SYSTEMCTL="$tmp/systemctl" NODE=node SITE= LSP_LOCAL= GH_API="file://$tmp/api" \
+    bash "$here/deploy-web-wallet.sh" > "$tmp/log" 2>&1 || rc=$?
+  [ "$(state)" = "$before" ] || fail "the dry run changed something"
+  ! grep -qE '^(stop|start|restart|daemon-reload)' "$tmp/calls" || fail "the dry run touched the unit"
+  return "$rc"
+}
+EXPORT="DRY: would stop lsp-b5b1.service and write $tmp/prov/lnaddr-names.json from $tmp/prov/lnaddr-names.sqlite"
+exports() { grep -qF "$EXPORT" "$tmp/log"; }
+ended() { grep -q '=== done === (DRY: nothing changed)' "$tmp/log"; }
+absent() { ! git -C "$W" cat-file -e "$1^{commit}" 2>/dev/null || fail "the checkout has ${1:0:10} already"; }
+stops() { # $1 what the run is, $2 why it must stop, then VAR=value...
+  local what=$1 why=$2; shift 2
+  if dry "$@"; then fail "$what: did not stop"; fi
+  grep -qF "STOPPED in step \"the web wallet checkout\": $why" "$tmp/log" || fail "$what: does not say why"
+  ! grep -q 'would stop' "$tmp/log" && ! ended || fail "$what: went on"
+}
+
+echo "--- a. forward, the store modified, not fetched"
+absent "$MODIFIES"
+for c in "" "$MODIFIES"; do
+  dry COMMIT="$c" || fail "a: stopped"
+  ended && grep -qF "DRY: would move $W to ${MODIFIES:0:10}" "$tmp/log" || fail "a: did not reach the move"
+  ! grep -q 'would stop' "$tmp/log" || fail "a: says it would export the names"
+done
+
+echo "--- b. back to a commit without the store"
+dry COMMIT="$OLD" ALLOW_BACK=1 || fail "b: stopped"
+exports && ended || fail "b: does not say it would export the names (commit in the checkout)"
+absent "$WITHOUT"
+dry COMMIT="$WITHOUT" ALLOW_BACK=1 || fail "b: stopped"
+exports && ended || fail "b: does not say it would export the names (commit not fetched)"
+
+echo "--- c. a commit that cannot be read"
+NONE=1111111111111111111111111111111111111111
+stops "c: no such commit" "could not read web ${NONE:0:10} from its origin" COMMIT="$NONE"
+mv "$tmp/api/compare" "$tmp/api/away"
+stops "c: no list of changes" "could not read what ${MODIFIES:0:10} changes" COMMIT="$MODIFIES"
+mv "$tmp/api/away" "$tmp/api/compare"
+mv "$tmp/src-web" "$tmp/src-away"
+stops "c: no origin" "could not fetch web ${MODIFIES:0:10} from its origin" COMMIT="$MODIFIES"
+echo "PASS: deploy-web-wallet.sh, 7 dry runs"

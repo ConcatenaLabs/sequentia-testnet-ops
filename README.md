@@ -168,12 +168,21 @@ export fails, the LSP is started again and nothing moves. The store's path is
 the LSP's own, read from its unit's environment (`LNADDR_STORE`, else
 `PROV_DIR/lnaddr-names.json`), or `NAMES=<path>`. Deployed forward again, the
 store takes back what the older code did meanwhile. A dry run fetches
-nothing: it asks the remote what `origin/main` is, and GitHub what that
-changes when the box has not fetched it yet.
+nothing into the checkouts: it asks the remote what `origin/main` is, and
+GitHub what that changes when the box has not fetched it yet. What it has to
+read of a commit the box does not have (the Caddyfile and the unit of the ops
+commit, whether the web wallet's has the names' store) it reads from that one
+commit, fetched into a temporary directory it removes. If the origin does not
+give the commit, the dry run stops and says so; name a commit the box has not
+fetched by its full id.
 
 Other units that run from the same checkout are named in its first step, and
 are not restarted by it. The unit's drop-ins (`systemd/lsp-b5b1.service.d/`)
 are installed by hand, as before.
+
+`bin/deploy-web-wallet-dry-run.test.sh` checks what a dry run says of the
+names' export, towards commits the box has and has not fetched, in a temporary
+directory (it needs git, node and python3, not docker).
 
 `bin/deploy-web-wallet.test.sh` runs it in a container with the box's Node
 (the official 22.11.0 build, checked against its published SHA-256), a

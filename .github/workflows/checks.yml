@@ -49,6 +49,8 @@ jobs:
         run: bin/deploy-leaf-makers.test.sh
       - name: the web wallet's deploy, rehearsed in a container with the box's Node
         run: bin/deploy-web-wallet.test.sh
+      - name: what the web wallet deploy's dry run says of the names' export
+        run: bin/deploy-web-wallet-dry-run.test.sh
       - name: fee proxy
         run: python3 -I bitcoin-ark/fee-proxy.test.py
       - name: staker fee distributor

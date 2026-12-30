@@ -43,9 +43,11 @@
 # Safe to paste again: checkouts already there stay, an installed Caddyfile or unit equal to the
 # repository's is left, and the LSP restarts only for a reason in step 4. DRY=1 reads only: it
 # fetches nothing into the checkouts (it asks the remote what origin/main is) and changes nothing on
-# the box. The incoming ops commit's Caddyfile and unit, which steps 1 and 2 compare and check, it
-# reads from that commit as fetched into its temporary directory when the ops checkout does not
-# have it yet; that directory, removed at the end, is its only write.
+# the box. The incoming ops commit's Caddyfile and unit, which steps 1 and 2 compare and check, and
+# whether the incoming web wallet commit has the names' store (step 3), it reads from those commits
+# as fetched into its temporary directory when the checkouts do not have them yet; that directory,
+# removed at the end, is its only write. A commit the origin does not give stops it: it does not
+# guess what that commit holds.
 # Takes under two minutes. Ends "=== done ===" or "STOPPED in step ...".
 set -Eeuo pipefail
 export LC_ALL=C
@@ -155,21 +157,33 @@ target() {
   g "$dir" rev-parse --verify --quiet "${want:-origin/main}^{commit}" || die "${want:-origin/main} is not in $dir's fetched history"
 }
 have() { g "$1" cat-file -e "$2^{commit}" 2>/dev/null; }
+# For a dry run, whose checkout $1 may not have commit $2: that one commit, fetched from the
+# checkout's origin into a repository of its own, $WORK/$3-incoming (at FETCH_HEAD), so the checkout
+# stays as it is. $4 is the variable that names the commit. Stops when the origin does not give it.
+peek() {
+  local dir=$1 to=$2 name=$3 var=$4 url
+  local at=$WORK/$name-incoming
+  [ ! -d "$at" ] || return 0
+  url=$(g "$dir" remote get-url origin)
+  git init -q "$at"
+  if ! git -c http.version=HTTP/1.1 -C "$at" fetch --quiet --depth 1 "$url" "$to" 2>/dev/null; then
+    git -c http.version=HTTP/1.1 -C "$at" fetch --quiet --depth 1 "$url" refs/heads/main || die "could not fetch $name ${to:0:10} from its origin to read it"
+  fi
+  [ "$(git -C "$at" rev-parse FETCH_HEAD)" = "$to" ] || die "could not read $name ${to:0:10} from its origin (give $var as a full commit id, or run again if origin/main just moved)"
+}
 # File $1 of the ops commit the deploy moves to ($o_to): from the ops checkout when it has that
-# commit (a real run has fetched it), else (a dry run) from that one commit fetched from the
-# checkout's origin into a repository of its own in $WORK, so the checkout stays as it is.
+# commit (a real run has fetched it), else (a dry run) from that commit as peek fetches it.
 ops_show() {
   if have "$OPS" "$o_to"; then g "$OPS" show "$o_to:$1"; return; fi
-  local peek=$WORK/ops-incoming url
-  if [ ! -d "$peek" ]; then
-    url=$(g "$OPS" remote get-url origin)
-    git init -q "$peek"
-    if ! git -c http.version=HTTP/1.1 -C "$peek" fetch --quiet --depth 1 "$url" "$o_to" 2>/dev/null; then
-      git -c http.version=HTTP/1.1 -C "$peek" fetch --quiet --depth 1 "$url" refs/heads/main || die "could not fetch ops ${o_to:0:10} from its origin to read it"
-    fi
-    [ "$(git -C "$peek" rev-parse FETCH_HEAD)" = "$o_to" ] || die "could not read ops ${o_to:0:10} from its origin (give OPS_COMMIT as a full commit id, or run again if origin/main just moved)"
-  fi
-  git -C "$peek" show "FETCH_HEAD:$1"
+  peek "$OPS" "$o_to" ops OPS_COMMIT
+  git -C "$WORK/ops-incoming" show "FETCH_HEAD:$1"
+}
+# Whether the web wallet commit the deploy moves to ($w_to) has file $1: from the checkout, or in
+# a dry run that does not have it there, from that commit as peek fetched it. The list of changed
+# files does not say: it names a modified file and a removed one alike.
+web_has() {
+  if have "$WALLET" "$w_to"; then g "$WALLET" cat-file -e "$w_to:$1" 2>/dev/null; return; fi
+  git -C "$WORK/web-incoming" cat-file -e "FETCH_HEAD:$1" 2>/dev/null
 }
 
 # Checks that checkout $1 may move to $2; -> 0 when it would move, 1 when it is there already.
@@ -316,11 +330,13 @@ fi
 STEP="the web wallet checkout"; step "$STEP"
 w_to=$(target "$WALLET" "$COMMIT")
 if may_move "$WALLET" "$w_to"; then
-  changed "$w_now" "$w_to" > "$WORK/changed"
+  # First, so a commit the origin does not give stops a dry run here, saying so.
+  have "$WALLET" "$w_to" || peek "$WALLET" "$w_to" web COMMIT
+  changed "$w_now" "$w_to" > "$WORK/changed" || die "could not read what ${w_to:0:10} changes from ${w_now:0:10}"
   say "${w_to:0:10} changes $(wc -l < "$WORK/changed") file(s)"
   # Away from the names' SQLite store: its names go to the JSON file the code without it reads.
   STORE_JS=tooling/lsp/lnaddr-store.mjs
-  if [ -e "$WALLET/$STORE_JS" ] && { { have "$WALLET" "$w_to" && ! g "$WALLET" cat-file -e "$w_to:$STORE_JS" 2>/dev/null; } || { ! have "$WALLET" "$w_to" && grep -qx "$STORE_JS" "$WORK/changed"; }; }; then
+  if [ -e "$WALLET/$STORE_JS" ] && ! web_has "$STORE_JS"; then
     names=$(names_store)
     if [ -z "$names" ]; then say "${w_to:0:10} has no names store, and the LSP keeps none on disk: nothing to export"
     elif [ ! -e "${names%.json}.sqlite" ]; then
