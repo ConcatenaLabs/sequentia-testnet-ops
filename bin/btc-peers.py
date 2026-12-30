@@ -91,11 +91,20 @@ def previous(path, now):
     try:
         with open(path, encoding="utf8") as f:
             old = json.load(f)
-        if not 0 < now - int(old["updated"]) <= SUCCESSIVE:
-            return {}
-        return {(int(p["id"]), int(p["conntime"])): p for p in old["peers"] if "listed" in p}
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, RecursionError):
         return {}
+    if not isinstance(old, dict) or type(old.get("updated")) is not int:
+        return {}
+    if not 0 < now - old["updated"] <= SUCCESSIVE or not isinstance(old.get("peers"), list):
+        return {}
+
+    fields = ("id", "conntime", "first_height", "best_headers", "best_blocks", "listed")
+    connections = {}
+    for p in old["peers"]:
+        # JSON booleans are not valid integers for any of these fields.
+        if isinstance(p, dict) and all(type(p.get(k)) is int for k in fields):
+            connections[(p["id"], p["conntime"])] = p
+    return connections
 
 
 def follow(p, height, prev):
@@ -108,10 +117,10 @@ def follow(p, height, prev):
     if q is None:
         e.update(first_height=height, best_headers=e["synced_headers"], best_blocks=e["synced_blocks"], listed=1)
     else:
-        e.update(first_height=int(q["first_height"]),
-                 best_headers=max(e["synced_headers"], int(q["best_headers"])),
-                 best_blocks=max(e["synced_blocks"], int(q["best_blocks"])),
-                 listed=int(q["listed"]) + 1)
+        e.update(first_height=q["first_height"],
+                 best_headers=max(e["synced_headers"], q["best_headers"]),
+                 best_blocks=max(e["synced_blocks"], q["best_blocks"]),
+                 listed=q["listed"] + 1)
     return e
 
 
