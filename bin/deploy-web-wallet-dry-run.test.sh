@@ -5,19 +5,23 @@
 # compare answers (files, through GH_API) are stand-ins. Runs, each changing nothing:
 #   a. forward to a commit not fetched here that modifies the store: no export;
 #   b. back to a commit without the store: the export, whether the checkout has that commit or not
-#      (then even when the list of changed files does not name the store);
+#      (then even when the list of changed files does not name the store), and when the checkout's
+#      origin is a relative path;
 #   c. a commit the origin does not have, an origin that does not answer, and a list of changed
-#      files that cannot be read: stops, says why, and says nothing of an export.
+#      files that cannot be read or is not one, and a git that cannot read the commit's tree: stops,
+#      says why, and says nothing of an export.
+# "Changing nothing" includes the checkouts' index, and no temporary directory is left behind.
 # Needs git, node and python3.  bin/deploy-web-wallet-dry-run.test.sh
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+unset GIT_OPTIONAL_LOCKS GIT_NO_LAZY_FETCH # the script sets its own
 export GIT_CONFIG_GLOBAL=$tmp/gitconfig GIT_CONFIG_NOSYSTEM=1
 git config --global user.email t@example.org; git config --global user.name t; git config --global init.defaultBranch main
 fail() { echo "FAIL: $*"; [ ! -f "$tmp/log" ] || sed 's/^/  | /' "$tmp/log"; exit 1; }
 STORE_JS=tooling/lsp/lnaddr-store.mjs
 W=$tmp/wallet O=$tmp/ops
-mkdir -p "$tmp/src-web/tooling/lsp" "$tmp/src-ops/systemd" "$tmp/src-ops/caddy" "$tmp/proc" "$tmp/api/compare" "$tmp/prov"
+mkdir -p "$tmp/src-web/tooling/lsp" "$tmp/src-ops/systemd" "$tmp/src-ops/caddy" "$tmp/proc" "$tmp/api/compare" "$tmp/prov" "$tmp/run" "$tmp/bin"
 
 cd "$tmp/src-ops"; git init -q
 echo ':80' > caddy/Caddyfile; echo '[Service]' > systemd/lsp-b5b1.service
@@ -39,28 +43,41 @@ echo '{"files":[{"filename":"other","status":"added"}]}' > "$tmp/api/compare/$NO
 cat > "$tmp/systemctl" <<SC
 #!/bin/sh
 echo "\$*" >> "$tmp/calls"
+ls -d "\$TMPDIR"/deploy-web-wallet.* >> "$tmp/workdirs" 2>/dev/null
 [ "\$1" = show ] || exit 0
 case "\$3" in ExecStart) echo "{ path=$tmp/unit-node ; argv[]=$tmp/unit-node $W/tooling/lsp/lsp-server.mjs ; }" ;; esac
 SC
 printf '#!/bin/sh\nexit 0\n' > "$tmp/unit-node"; chmod +x "$tmp/systemctl" "$tmp/unit-node"
 : > "$tmp/prov/lnaddr-names.sqlite"
+# A git that fails to read one path of a tree, as on a damaged object, and is the real one otherwise.
+cat > "$tmp/bin/git" <<SC
+#!/bin/sh
+case " \$* " in *" ls-tree "*" $STORE_JS "*) echo "fatal: not a tree object" >&2; exit 128 ;; esac
+exec "$(command -v git)" "\$@"
+SC
+chmod +x "$tmp/bin/git"
+# Tracked files whose times differ from the index's: a git status that may write the index does.
+touch -d '2001-01-01' "$W/tooling/lsp/lsp-server.mjs" "$O/caddy/Caddyfile"
 
 state() { # everything a dry run must leave as it is
   local d
   for d in "$W" "$O"; do
-    git -C "$d" rev-parse HEAD; git -C "$d" for-each-ref; git -C "$d" status --porcelain
+    git -C "$d" rev-parse HEAD; git -C "$d" for-each-ref; GIT_OPTIONAL_LOCKS=0 git -C "$d" status --porcelain
+    [ ! -e "$d/.git/index" ] || { sha256sum "$d/.git/index"; stat -c %y "$d/.git/index"; }
     find "$d/.git/objects" -type f | sort; ls "$d/.git/FETCH_HEAD" 2>/dev/null || true
   done
   ls "$tmp/prov"; ls "$tmp/keep" 2>/dev/null || true
 }
 dry() { # VAR=value... ; the run's exit status, its output in $tmp/log
   local before rc=0
-  before=$(state)
-  env "$@" DRY=1 REQUIRE_ROOT=0 WALLET="$W" OPS="$O" PROV="$tmp/prov" PROC="$tmp/proc" KEEP="$tmp/keep" LOCK="$tmp/lock" \
+  before=$(state); : > "$tmp/workdirs"
+  env "$@" TMPDIR="$tmp/run" DRY=1 REQUIRE_ROOT=0 WALLET="$W" OPS="$O" PROV="$tmp/prov" PROC="$tmp/proc" KEEP="$tmp/keep" LOCK="$tmp/lock" \
     UNIT_LIVE="$O/systemd/lsp-b5b1.service" CADDY_LIVE="$O/caddy/Caddyfile" NAMES="$tmp/prov/lnaddr-names.json" \
     SYSTEMCTL="$tmp/systemctl" NODE=node SITE= LSP_LOCAL= GH_API="file://$tmp/api" \
     bash "$here/deploy-web-wallet.sh" > "$tmp/log" 2>&1 || rc=$?
   [ "$(state)" = "$before" ] || fail "the dry run changed something"
+  [ -s "$tmp/workdirs" ] || fail "the dry run did not work in TMPDIR"
+  [ -z "$(find "$tmp/run" -mindepth 1 -maxdepth 1 -name 'deploy-web-wallet.*')" ] || fail "the dry run left its temporary directory"
   ! grep -qE '^(stop|start|restart|daemon-reload)' "$tmp/calls" || fail "the dry run touched the unit"
   return "$rc"
 }
@@ -89,6 +106,10 @@ exports && ended || fail "b: does not say it would export the names (commit in t
 absent "$WITHOUT"
 dry COMMIT="$WITHOUT" ALLOW_BACK=1 || fail "b: stopped"
 exports && ended || fail "b: does not say it would export the names (commit not fetched)"
+git -C "$W" remote set-url origin ../src-web
+dry COMMIT="$WITHOUT" ALLOW_BACK=1 || fail "b: stopped (relative origin)"
+exports && ended || fail "b: does not say it would export the names (relative origin)"
+git -C "$W" remote set-url origin "$tmp/src-web"
 
 echo "--- c. a commit that cannot be read"
 NONE=1111111111111111111111111111111111111111
@@ -96,6 +117,15 @@ stops "c: no such commit" "could not read web ${NONE:0:10} from its origin" COMM
 mv "$tmp/api/compare" "$tmp/api/away"
 stops "c: no list of changes" "could not read what ${MODIFIES:0:10} changes" COMMIT="$MODIFIES"
 mv "$tmp/api/away" "$tmp/api/compare"
+list=$tmp/api/compare/$NOW...$MODIFIES; cp "$list" "$tmp/list"
+for answer in '{}' '[]' '{"files":null}' '{"files":[{"status":"modified"}]}'; do
+  echo "$answer" > "$list"
+  stops "c: compare answers $answer" "could not read what ${MODIFIES:0:10} changes" COMMIT="$MODIFIES"
+done
+cp "$tmp/list" "$list"
+for c in "$OLD" "$MODIFIES"; do # in the checkout, and not fetched
+  stops "c: git cannot read the tree" "could not read whether web ${c:0:10} has $STORE_JS" COMMIT="$c" ALLOW_BACK=1 PATH="$tmp/bin:$PATH"
+done
 mv "$tmp/src-web" "$tmp/src-away"
 stops "c: no origin" "could not fetch web ${MODIFIES:0:10} from its origin" COMMIT="$MODIFIES"
-echo "PASS: deploy-web-wallet.sh, 7 dry runs"
+echo "PASS: deploy-web-wallet.sh, 14 dry runs"

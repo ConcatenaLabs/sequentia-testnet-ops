@@ -81,7 +81,10 @@ die()  { printf '\nSTOPPED in step "%s": %s\n' "${STEP:-start}" "$*" >&2; exit 1
 g() { local dir=$1; shift; git -c safe.directory="$dir" -c http.version=HTTP/1.1 -C "$dir" "$@"; }
 sc() { $SYSTEMCTL "$@"; }
 dry() { [ "$DRY" = 1 ]; }
-WORK=$(mktemp -d /tmp/deploy-web-wallet.XXXXXX)
+# A dry run's git leaves the checkouts' index as it is (status and diff rewrite it otherwise) and
+# fetches no missing object into a partial clone (a git before 2.44 does not know that variable).
+if dry; then export GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1; fi
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/deploy-web-wallet.XXXXXX")
 # The LSP stopped for an export is started again however the script ends.
 lsp_stopped=0
 on_exit() {
@@ -165,6 +168,9 @@ peek() {
   local at=$WORK/$name-incoming
   [ ! -d "$at" ] || return 0
   url=$(g "$dir" remote get-url origin)
+  # A relative path is relative to the checkout, not to $at. As git reads it, a colon before any
+  # slash is a host or a transport (host:path, https://...), not a path.
+  case "${url%%/*}" in ''|*:*) ;; *) url=$(cd "$dir" && pwd)/$url ;; esac
   git init -q "$at"
   if ! git -c http.version=HTTP/1.1 -C "$at" fetch --quiet --depth 1 "$url" "$to" 2>/dev/null; then
     git -c http.version=HTTP/1.1 -C "$at" fetch --quiet --depth 1 "$url" refs/heads/main || die "could not fetch $name ${to:0:10} from its origin to read it"
@@ -180,10 +186,15 @@ ops_show() {
 }
 # Whether the web wallet commit the deploy moves to ($w_to) has file $1: from the checkout, or in
 # a dry run that does not have it there, from that commit as peek fetched it. The list of changed
-# files does not say: it names a modified file and a removed one alike.
+# files does not say: it names a modified file and a removed one alike. -> 0 when it has it, 1 when
+# it does not; a git that cannot read the commit stops the deploy, and is never taken for "no".
 web_has() {
-  if have "$WALLET" "$w_to"; then g "$WALLET" cat-file -e "$w_to:$1" 2>/dev/null; return; fi
-  git -C "$WORK/web-incoming" cat-file -e "FETCH_HEAD:$1" 2>/dev/null
+  local got=''
+  if have "$WALLET" "$w_to"; then g "$WALLET" ls-tree -z --name-only "$w_to" -- "$1"
+  else git -C "$WORK/web-incoming" ls-tree -z --name-only FETCH_HEAD -- "$1"
+  fi > "$WORK/ls-tree" || die "could not read whether web ${w_to:0:10} has $1"
+  IFS= read -r -d '' got < "$WORK/ls-tree" || true
+  [ "$got" = "$1" ]
 }
 
 # Checks that checkout $1 may move to $2; -> 0 when it would move, 1 when it is there already.
@@ -239,7 +250,12 @@ changed() {
   python3 - "$GH_API/compare/$1...$2" <<'PY'
 import json, sys, urllib.request
 r = urllib.request.Request(sys.argv[1], headers={"Accept": "application/vnd.github+json", "User-Agent": "deploy-web-wallet"})
-for f in json.load(urllib.request.urlopen(r, timeout=30)).get("files", []): print(f["filename"])
+data = json.load(urllib.request.urlopen(r, timeout=30))
+if not (isinstance(data, dict) and isinstance(data.get("files"), list)):
+    sys.exit("the compare answer has no list of files")
+if not all(isinstance(f, dict) and isinstance(f.get("filename"), str) for f in data["files"]):
+    sys.exit("the compare answer lists a file without a name")
+for f in data["files"]: print(f["filename"])
 PY
 }
 
