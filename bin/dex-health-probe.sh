@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The DEX's health on the box, every five minutes (seq-health-probe.timer): one line a check, to
+# The DEX's health on the box, and the Arca operator's watcher, every five minutes (seq-health-probe.timer): one line a check, to
 # the journal, then the verdict. Exits 0 when every check passes; otherwise exits 1, and its last
 # line names each check that failed and what it read, so `systemctl status seq-health-probe`
 # and `journalctl -u seq-health-probe` say why.
@@ -22,6 +22,11 @@ MIN_MARKETS=${MIN_MARKETS:-20}
 OCEAN=${OCEAN:-/root/seqdex-bin/ocean}
 WALLET_RPC=${WALLET_RPC:-localhost:19500}
 PROBE_STATE=${PROBE_STATE:-/var/lib/seq-health-probe}
+# The Arca operator's metrics (arcad's metrics_listen). Its watcher answers a coin's checkpoint
+# published early within the coin's exit delay (36 hours at least), on every block and every 30 s
+# without one: a watcher that has not passed for ARCA_WATCHER_MAX seconds is stuck long before that.
+ARCA_METRICS=${ARCA_METRICS:-http://127.0.0.1:3536/metrics}
+ARCA_WATCHER_MAX=${ARCA_WATCHER_MAX:-900}
 
 failed=()
 line() { printf '%-24s %s\n' "$1" "$2"; }
@@ -70,6 +75,29 @@ try:
     m = json.load(sys.stdin)["markets"]; print(len(m), sum(1 for x in m if x.get("last_price")))
 except Exception: print("0 0")')
 check relay_markets "${m% *} markets, ${m#* } with a last price" "$([ "${m% *}" -ge "$MIN_MARKETS" ] && echo 0 || echo 1)"
+
+if ! metrics=$(curl -fsS --max-time 10 "$ARCA_METRICS" 2>/dev/null) || [ -z "$metrics" ]; then
+  check arca_watcher "no answer from $ARCA_METRICS" 1
+else
+  # Require exactly one non-negative finite number; reject malformed values and compare without truncation.
+  age_status=$(awk -v max="$ARCA_WATCHER_MAX" '
+    $1 == "arca_watcher_last_pass_age_seconds" {
+      n++
+      val = $2
+    }
+    END {
+      if (n == 0) { print "missing"; exit }
+      if (n > 1 || val !~ /^[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?$/) { print "invalid " val; exit }
+      if (val + 0 <= max + 0) printf "ok %s\n", val; else printf "stale %s\n", val
+    }
+  ' <<<"$metrics")
+  case "$age_status" in
+    missing) check arca_watcher "not published by this arcad" 0 ;;
+    ok\ *) check arca_watcher "last pass ${age_status#ok }s ago" 0 ;;
+    stale\ *) check arca_watcher "last pass ${age_status#stale }s ago" 1 ;;
+    *) check arca_watcher "invalid metric (${age_status#invalid })" 1 ;;
+  esac
+fi
 
 for u in $UNITS; do
   s=$(systemctl is-active "$u" 2>/dev/null); s=${s:-unknown}
