@@ -4,7 +4,7 @@
 //   node --test regression/checks/trades.test.mjs
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { btcPurchasesOpen, stillMoving, settledInTime, inTree, settleWaitMs, settleStatedMs, statedWaitMs, endWord, waitedInTime, TICKET_MS, OVERRUN,
+import { btcPurchasesOpen, stillMoving, settledInTime, reportSettlement, inTree, settleWaitMs, settleStatedMs, statedWaitMs, endWord, waitedInTime, TICKET_MS, OVERRUN,
   tabNeed, dexNeed, followedInTime, followedWords, BOUND_MS, arrivedWhole, UNSTATED_WAIT_MS, waitStated, waitedDetail, WAIT_WORDS, newRecord } from './trades.mjs'
 import { lineNeed, noRowWords, cardWords } from '../lib/holdings.mjs'
 
@@ -230,4 +230,33 @@ test('a firm trade in the tree that settles after its row\'s wait fails; at or b
   assert.deepEqual(settledInTime('USDX', 'GOLD', done, 'Settled', 209000, 360000), { ok: true, word: 'Settled' })
   assert.deepEqual(settledInTime('USDX', 'GOLD', done, 'Settled'), { ok: true, word: 'Settled' }, 'without times, as before')
   assert.equal(settledInTime('USDX', 'GOLD', done, null, 360000, 360000).ok, false, 'never settled still fails')
+})
+
+function firmSettlement (ms) {
+  const notes = []
+  const report = { note: (line) => notes.push(line) }
+  const done = 'Received, settling (within about 6 min)'
+  const verdict = reportSettlement(report, 'WW-TRADE-USDX-GOLD-BUY', 'USDX', 'GOLD', done, 'Settled', ms, settleStatedMs(done))
+  return { verdict, notes }
+}
+
+test('a firm trade settling below or at the measured p90 passes without a warning', () => {
+  for (const ms of [106_000, 138_000]) {
+    const { verdict, notes } = firmSettlement(ms)
+    assert.equal(verdict.ok, true)
+    assert.deepEqual(notes, [])
+  }
+})
+
+test('a firm trade settling above p90 within the stated wait passes with a warning', () => {
+  const { verdict, notes } = firmSettlement(209_500)
+  assert.equal(verdict.ok, true)
+  assert.deepEqual(notes, ["WARN WW-TRADE-USDX-GOLD-BUY desktop Settled 209.5 s after Received, over the operator's measured p90 of 138 s"])
+})
+
+test('a firm trade settling past the stated wait still fails and warns', () => {
+  const { verdict, notes } = firmSettlement(361_000)
+  assert.equal(verdict.ok, false)
+  assert.equal(verdict.late, true)
+  assert.equal(notes.length, 1)
 })
