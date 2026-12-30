@@ -129,6 +129,15 @@ export function settledInTime (pay, get, done, later, laterMs = null, boundMs = 
   }
   return { ok: false, word: later || done }
 }
+// The operator's measured p90 is a warning threshold. The row's wait still decides the verdict.
+const SETTLE_P90_MS = 138_000
+export function reportSettlement (report, id, pay, get, done, later, laterMs, boundMs) {
+  const v = settledInTime(pay, get, done, later, laterMs, boundMs)
+  if (inTree(pay, get) && /^Received/.test(done) && /^Settled/.test(later) && laterMs > SETTLE_P90_MS) {
+    report.note(`WARN ${id} desktop Settled ${secs(laterMs)} s after Received, over the operator's measured p90 of ${SETTLE_P90_MS / 1000} s`)
+  }
+  return v
+}
 const REVIEW_MS = 60000
 // How far past its stated wait an indicative trade is still watched, so the line says when it ended.
 export const OVERRUN = 3
@@ -309,7 +318,7 @@ const RESTORE_MS = 40 * 60_000
 export const RESTORE_BOUND_MS = 5 * 60_000
 
 // One trade in the Trade tab. -> { ok, detail }
-async function tabTrade (h, pay, get, amount) {
+async function tabTrade (h, pay, get, amount, report, id) {
   await h.click('[data-tab=swap]'); await sleep(1000)
   // A ticket left open by the line before (one that came after its bound) is cancelled, as a
   // person would, so each line starts from the composer and fails only for its own trade.
@@ -367,7 +376,7 @@ async function tabTrade (h, pay, get, amount) {
       laterMs = Date.now() - tR
       laterS = (laterMs / 1000).toFixed(1)
     }
-    const v = settledInTime(pay, get, done, later, laterMs, settleMs)
+    const v = reportSettlement(report, id, pay, get, done, later, laterMs, settleMs)
     let ok = !slow && v.ok
     let tail = laterS == null ? '' : v.ok ? `, then ${v.word} ${laterS} s later`
       : v.late ? `, then ${v.word} only ${laterS} s later, past the ${settleMs / 1000} s (${settleWhy})`
@@ -829,7 +838,8 @@ async function tradeLines (b, report, w, wp) {
   for (const [id, pay, get, amount] of TAB_TRADES) {
     const line = tabLine(pay, get, amount)
     const key = 'WW-' + pairOf(id)
-    const ok = await report.line('WW-TRADE-' + id, 'desktop', line, wp, counted('WW-TRADE-' + id, unlessUnbought('WW-TRADE-' + id, key, () => tabTrade(w, pay, get, amount)
+    const lineId = 'WW-TRADE-' + id
+    const ok = await report.line(lineId, 'desktop', line, wp, counted(lineId, unlessUnbought(lineId, key, () => tabTrade(w, pay, get, amount, report, lineId)
       .then((r) => { if (r.ok && pay === 'BTC' && r.trade) arkPurchase = { trade: r.trade, t: Date.now() }; return r })
       .catch((e) => ({ ok: false, detail: String(e && e.message || e) })))))
     mark(id, key, lastStatus() === 'SKIP' ? 'skip' : !!ok)
