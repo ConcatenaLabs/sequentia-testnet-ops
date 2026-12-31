@@ -1177,7 +1177,7 @@ async function trade (pair, rail, side, usd) {
       onchainSlotNoOfferStreak.set(onchainKey, streak + 1)
       onchainSlotCooldown.set(onchainKey, now() + nextBackoffMs(streak, { baseMs: 60000, maxMs: ONCHAIN_NO_OFFER_MAX_BACKOFF_MS }))
     } else {
-      if (isOnchainCollisionError(errMsg) || /\([1-9]\d* candidates/.test(errMsg)) {
+      if (isOnchainCollisionError(errMsg) || /\([1-9]\d* candidates?\b/.test(errMsg)) {
         onchainSlotNoOfferStreak.delete(onchainKey)
       }
       if (isOnchainCollisionError(errMsg) && ONCHAIN_BUSY_COOLDOWN_MS > 0) {

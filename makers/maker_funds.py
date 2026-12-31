@@ -1449,6 +1449,9 @@ def recycle_bridged_thresholds(ticker, consumer_need, target_override=None, floo
         raise ValueError("invalid min_split_units for %s: %r" % (ticker, min_split))
     if floor > target:
         raise ValueError("floor_units (%s) exceeds target_units (%s) for %s" % (floor, target, ticker))
+    for label, val in (("target_units", target), ("floor_units", floor), ("min_split_units", min_split)):
+        if not math.isfinite(val * 1_000_000):
+            raise ValueError("scaled %s overflows for %s: %r" % (label, ticker, val))
     return target, floor, min_split
 
 
