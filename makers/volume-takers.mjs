@@ -20,12 +20,14 @@
 // when the step's last `clean_minutes` broke no rule. Any rule broken holds the ramp at the step
 // below and says which (`HOLD` in the log): the box's CPU pressure over `max_cpu_pressure` (the
 // share of the last minute its tasks waited for a CPU; the load average over `max_load_share` of
-// its cores where the kernel keeps none), a rail's success rate under `min_success` (over its last 50 trades), the in-tree trade's
+// its cores where the kernel keeps none), a rail's success rate under `min_success` (over up to its
+// last 50 trades in the last hour when at least 10 occurred, else its last 50), the in-tree trade's
 // p95 time over `max_tree_p95_ms` (the operator's co-signing is most of it), or the wallet probe
 // (a person's trade, through the public wallet-facing maker, every `probe_seconds`) slower by more
-// than `max_probe_worse_ms` than at the first step. While the operator's finality waits on the
-// Bitcoin anchor (`chain`), the in-tree rail and the probe make no trade and the ramp holds (a
-// pause, never a step back); Lightning and the chain need no Arca finality and trade on.
+// than `max_probe_worse_ms` than at the first step. While the operator's finality is stalled on the
+// Bitcoin anchor, follower lag, or a certificate backlog (`chain`), the in-tree rail and the probe
+// make no trade and the ramp holds (a pause, never a step back); Lightning and the chain need no
+// Arca finality and trade on.
 //
 //   node makers/volume-takers.mjs --config /etc/volume-takers/volume-takers.json [--dry-run]
 //
@@ -223,6 +225,30 @@ export async function runPlnTakeWithRetry ({
     }
   }
   throw new Error('pln take retry loop terminated without a result')
+}
+
+export function chainPauseReason (c, { certRoundsThreshold = 20 } = {}) {
+  if (!c || typeof c !== 'object') return null
+  if (c.waiting_on === 'anchor' || c.waiting_on === 'anchor_status') {
+    return `the Bitcoin anchor (at ${c.anchor_height} for ${Math.round((c.anchor_unchanged_seconds || 0) / 60)} min)`
+  }
+  if (c.waiting_on === 'follower') return `the operator's chain follower (lag or failing passes)`
+  if (c.waiting_on === 'certificates') {
+    const roundsWaiting = typeof c.rounds_waiting_count === 'number' && Number.isFinite(c.rounds_waiting_count)
+      ? c.rounds_waiting_count : (Array.isArray(c.rounds_waiting) ? c.rounds_waiting.length : 0)
+    if (roundsWaiting >= certRoundsThreshold) {
+      const age = typeof c.anchor_unchanged_seconds === 'number' && Number.isFinite(c.anchor_unchanged_seconds) ? c.anchor_unchanged_seconds : 0
+      return `Arca certificates (${roundsWaiting} rounds waiting, anchor unchanged ${Math.round(age / 60)} min)`
+    }
+  }
+  return null
+}
+
+export function railSuccessSample (trades, rail, nowMs, { maxCount = 50, maxAgeMs = 3600e3, minRecent = 10, minFallback = 20 } = {}) {
+  const recent = trades.filter((x) => x.rail === rail && x.t > nowMs - maxAgeMs).slice(-maxCount)
+  if (recent.length >= minRecent) return recent
+  const all = trades.filter((x) => x.rail === rail).slice(-maxCount)
+  return all.length >= minFallback ? all : []
 }
 
 export function trimTradesWindow (trades, cutoffMs, rails = ['tree', 'pln', 'onchain'], keepPerRail = 50) {
@@ -1200,7 +1226,7 @@ function launch (pair, rail, sizeBounds) {
   })
 }
 
-// ---- the operator's finality (cfg.chain: its /v1/chain): while it waits on the Bitcoin anchor
+// ---- the operator's finality (cfg.chain: its /v1/chain): while finality is stalled
 // the in-tree rail makes no trade, and the ramp holds where it is, a pause and not a fault, never
 // stepping back for it; the Lightning and on-chain rails, which need no Arca finality, trade on
 let chainWait = null
@@ -1208,7 +1234,7 @@ async function readChain () {
   if (!cfg.chain) return
   try {
     const c = await (await fetch(cfg.chain, { signal: AbortSignal.timeout(10000) })).json()
-    chainWait = ['anchor', 'anchor_status'].includes(c.waiting_on) ? `the Bitcoin anchor (at ${c.anchor_height} for ${Math.round((c.anchor_unchanged_seconds || 0) / 60)} min)` : null
+    chainWait = chainPauseReason(c)
   } catch { chainWait = null }
 }
 
@@ -1238,9 +1264,9 @@ function globalRules () {
 }
 function railRules (rail) {
   const broken = []
-  const last = trades.filter((x) => x.rail === rail).slice(-50)
-  if (last.length >= 20) {
-    const s = last.filter((x) => x.ok).length / last.length
+  const sample = railSuccessSample(trades, rail, now())
+  if (sample.length) {
+    const s = sample.filter((x) => x.ok).length / sample.length
     if (s < RAMP.min_success) broken.push(`${rail} success ${(s * 100).toFixed(1)}%`)
   }
   if (rail === 'tree') {
