@@ -69,6 +69,17 @@ export function isPlnSizeRaceError (msg) {
 export function isPlnNoOfferError (msg) {
   return /^no (?:ask|bid) offer on the allowed rails/.test(String(msg ?? ''))
 }
+export function isInsufficientUtxoError (msg) {
+  return String(msg ?? '').includes('total utxo amount does not cover target amount')
+}
+export function isNoLiquidityOfferError (msg) {
+  const s = String(msg ?? '')
+  return /^no (?:ask|bid) offer on the allowed rails\b/.test(s) && s.includes('(0 candidates')
+}
+export function nextBackoffMs (streak, { baseMs = 60000, maxMs = 600000 } = {}) {
+  const n = Math.max(0, Math.floor(Number(streak) || 0))
+  return Math.min(maxMs, baseMs * 2 ** Math.min(n, 20))
+}
 export function slotKeyOf (rail, pairKey, side) {
   // Tree swaps may flip sides based on per-wallet inventory, so lock tree per pair;
   // pln and onchain have disjoint buy/sell maker processes, so lock per (pair, side).
@@ -1001,6 +1012,8 @@ const inFlightPayAsset = new Set()  // on-chain pay-asset lock — prevents conc
 const plnCooldown = createMakerCooldown(now)
 const onchainSlotCooldown = new Map() // `${pair.key}:${side}` -> expiresAt
 const onchainPayAssetCooldown = new Map() // payAsset -> expiresAt (e.g. empty interactive bridged address awaiting recycle)
+const onchainPayAssetStreak = new Map() // payAsset -> consecutive insufficient-UTXO failure count
+const onchainSlotNoOfferStreak = new Map() // `${pair.key}:${side}` -> consecutive 0-candidate no-offer count
 const PLN_SETTLE_COOLDOWN_MS = parseNonNegInt(cfg.crosser?.pln_settle_cooldown_ms, 20000, 'crosser.pln_settle_cooldown_ms', { min: 0, max: 600000 })
 const PLN_BUSY_COOLDOWN_MS = parseNonNegInt(cfg.crosser?.pln_busy_cooldown_ms, 90000, 'crosser.pln_busy_cooldown_ms', { min: 0, max: 600000 })
 const PLN_BUSY_RETRIES = parseNonNegInt(cfg.crosser?.pln_busy_retries, 1, 'crosser.pln_busy_retries', { min: 0, max: 3 })
@@ -1138,17 +1151,26 @@ async function trade (pair, rail, side, usd) {
     })
   }
   const onchainKey = `${pair.key}:${side}`
+  const payAsset = payAssetOf(pair, side)
   const famList = onchainFamiliesOf(pair, side)
   const usesWallet = famList.includes('covenant') || famList.includes('samechain')
   try {
     const r = await crosserTake(pair, side, atoms, famList.join(','), [], usesWallet)
+    onchainPayAssetStreak.delete(payAsset)
+    onchainSlotNoOfferStreak.delete(onchainKey)
     if (ONCHAIN_SETTLE_COOLDOWN_MS > 0) onchainSlotCooldown.set(onchainKey, now() + ONCHAIN_SETTLE_COOLDOWN_MS)
     return r
   } catch (e) {
-    if (String(e.message || '').includes('total utxo amount does not cover target amount')) {
-      onchainPayAssetCooldown.set(payAssetOf(pair, side), now() + 60000)
+    if (isInsufficientUtxoError(e.message)) {
+      const streak = onchainPayAssetStreak.get(payAsset) || 0
+      onchainPayAssetStreak.set(payAsset, streak + 1)
+      onchainPayAssetCooldown.set(payAsset, now() + nextBackoffMs(streak))
     }
-    if (isOnchainCollisionError(e.message) && ONCHAIN_BUSY_COOLDOWN_MS > 0) {
+    if (isNoLiquidityOfferError(e.message)) {
+      const streak = onchainSlotNoOfferStreak.get(onchainKey) || 0
+      onchainSlotNoOfferStreak.set(onchainKey, streak + 1)
+      onchainSlotCooldown.set(onchainKey, now() + nextBackoffMs(streak))
+    } else if (isOnchainCollisionError(e.message) && ONCHAIN_BUSY_COOLDOWN_MS > 0) {
       onchainSlotCooldown.set(onchainKey, now() + ONCHAIN_BUSY_COOLDOWN_MS)
     } else if (ONCHAIN_SETTLE_COOLDOWN_MS > 0) {
       onchainSlotCooldown.set(onchainKey, now() + ONCHAIN_SETTLE_COOLDOWN_MS)

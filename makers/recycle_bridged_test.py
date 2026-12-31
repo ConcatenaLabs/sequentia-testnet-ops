@@ -945,6 +945,56 @@ class CmdRecycleBridgedTest(unittest.TestCase):
         self.assertEqual(created_inputs, [["s1", "f2"], ["s2", "f1"]])
         self.assertEqual(fee_assets, ["tSEQ", "tSEQ"])
 
+    def test_thresholds_scale_from_consumer_need_and_keep_eurc_defaults(self):
+        need = {"USDC.e": 2000}
+        # USDC.e scales from need=2000; EURC.e keeps legacy defaults
+        self.assertEqual(maker_funds.recycle_bridged_thresholds("USDC.e", need), (2000.0, 1000.0, 15.0))
+        self.assertEqual(maker_funds.recycle_bridged_thresholds("EURC.e", need), (3.0, 1.8, 0.35))
+        # Explicit overrides win
+        self.assertEqual(maker_funds.recycle_bridged_thresholds("USDC.e", need, 10.0, 5.0, 1.0), (10.0, 5.0, 1.0))
+
+        # End-to-end dry-run: held=4.45 USDC.e (>= legacy 1.8, < scaled 1000.0) MUST recycle when wallet holds surplus
+        with open(self.targets_path, "w") as f:
+            json.dump({"consumers": {"volume-taker-interactive": {"address": INTERACTIVE_ADDR, "need": {"USDC.e": 2000}}}}, f)
+
+        def fake_rpc(node, method, params=None, wallet=None):
+            if method == "dumpassetlabels":
+                return {"USDC.e": USDC_ID, "EURC.e": EURC_ID, "tSEQ": TSEQ_ID, "USDX": USDX_ID}
+            if method == "getblockheader":
+                return {"confirmations": 1}
+            if method == "getaddressinfo":
+                return {"ismine": False}
+            if method == "listwallets":
+                return ["volume-taker"]
+            if method == "getbestblockhash":
+                return "00" * 32
+            if method == "listsinceblock":
+                return {"transactions": []}
+            if method == "listunspent":
+                return [
+                    {"txid": "r1", "vout": 0, "asset": USDC_ID, "amount": 0.01, "spendable": True},
+                    {"txid": "s1", "vout": 0, "asset": USDC_ID, "amount": 0.20, "spendable": True},
+                    {"txid": "s2", "vout": 0, "asset": USDC_ID, "amount": 0.20, "spendable": True},
+                ]
+            raise AssertionError(f"unexpected RPC {method}")
+
+        import io, contextlib
+        buf = io.StringIO()
+        with mock.patch.object(maker_funds, "rpc", side_effect=fake_rpc), \
+             mock.patch.object(maker_funds, "onchain_at", return_value=4_450_000), \
+             contextlib.redirect_stdout(buf):
+            maker_funds.cmd_recycle_bridged(self._args(
+                tickers="USDC.e",
+                target_units=None,
+                floor_units=None,
+                min_split_units=None,
+                reserve_units=0.8,
+                dry_run=True,
+            ))
+        out = buf.getvalue()
+        self.assertIn("would move 40000000 atoms", out)
+        self.assertNotIn("enough", out)
+
 
 if __name__ == "__main__":
     unittest.main()

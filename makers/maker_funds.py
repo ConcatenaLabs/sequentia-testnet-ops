@@ -1410,6 +1410,39 @@ def cmd_books(a):
         die("%d pairs short" % short)
 
 
+def recycle_bridged_thresholds(ticker, consumer_need, target_override=None, floor_override=None, min_split_override=None):
+    """Resolve per-ticker (target_units, floor_units, min_split_units) for recycle-bridged.
+    When CLI overrides are omitted and volume-taker-interactive.need[ticker] is present in
+    liquidity-targets.json, scale target/floor/min_split from it so scaled assets (e.g. USDC.e)
+    are recycled promptly instead of falling back to the legacy 3.0 / 1.8 / 0.35 defaults."""
+    import math
+
+    need_val = consumer_need.get(ticker) if isinstance(consumer_need, dict) else None
+    if need_val is not None:
+        if isinstance(need_val, bool) or not isinstance(need_val, (int, float)) or not math.isfinite(need_val) or need_val <= 0:
+            raise ValueError("invalid volume-taker-interactive.need[%s]: %r" % (ticker, need_val))
+        default_target = float(need_val)
+        default_floor = default_target * 0.5
+        default_min_split = max(0.35, min(15.0, default_target * 0.01))
+    else:
+        default_target = 3.0
+        default_floor = 1.8
+        default_min_split = 0.35
+
+    target = float(default_target if target_override is None else target_override)
+    floor = float(default_floor if floor_override is None else floor_override)
+    min_split = float(default_min_split if min_split_override is None else min_split_override)
+    if not math.isfinite(target) or target < 1e-6:
+        raise ValueError("invalid target_units for %s: %r" % (ticker, target))
+    if not math.isfinite(floor) or floor < 0.0:
+        raise ValueError("invalid floor_units for %s: %r" % (ticker, floor))
+    if not math.isfinite(min_split) or min_split < 1e-6:
+        raise ValueError("invalid min_split_units for %s: %r" % (ticker, min_split))
+    if floor > target:
+        raise ValueError("floor_units (%s) exceeds target_units (%s) for %s" % (floor, target, ticker))
+    return target, floor, min_split
+
+
 def recycle_bridged_plan(held_addr_atoms, wallet_confirmed_atoms, target_atoms, floor_atoms, reserve_atoms, splits=4, min_split_atoms=200000):
     """Compute how many atoms to recycle from the taker RPC wallet to its interactive address,
     and split them into independent outputs so consecutive lifts do not exhaust mempool chains.
@@ -2735,15 +2768,19 @@ def cmd_recycle_bridged(a):
     if a.wallet not in allowed_wallets or a.wallet in ALLOWED_SOURCES or REFUSED.search(a.wallet):
         die("recycle-bridged may only spend from %s, refused wallet %s" % (", ".join(sorted(allowed_wallets)), a.wallet))
     for name, val, lo in (
-        ("target_units", a.target_units, 1e-6),
-        ("floor_units", a.floor_units, 0.0),
         ("reserve_units", a.reserve_units, 0.0),
-        ("min_split_units", a.min_split_units, 1e-6),
         ("lock_wait_seconds", getattr(a, "lock_wait_seconds", 15.0), 0.0),
     ):
         if not math.isfinite(val) or val < lo:
             die("invalid --%s: %r" % (name.replace("_", "-"), val))
-    if a.floor_units > a.target_units:
+    for name, val, lo in (
+        ("target_units", a.target_units, 1e-6),
+        ("floor_units", a.floor_units, 0.0),
+        ("min_split_units", a.min_split_units, 1e-6),
+    ):
+        if val is not None and (not math.isfinite(val) or val < lo):
+            die("invalid --%s: %r" % (name.replace("_", "-"), val))
+    if a.target_units is not None and a.floor_units is not None and a.floor_units > a.target_units:
         die("--floor-units (%s) exceeds --target-units (%s)" % (a.floor_units, a.target_units))
     if a.splits < 1:
         die("invalid --splits: %r" % (a.splits,))
@@ -2758,9 +2795,22 @@ def cmd_recycle_bridged(a):
 
     with open(a.targets) as tfh:
         tcfg = json.load(tfh)
-    expected = (tcfg.get("consumers", {}).get("volume-taker-interactive") or {}).get("address", "")
+    consumer = tcfg.get("consumers", {}).get("volume-taker-interactive") or {}
+    expected = consumer.get("address", "")
     if not expected or a.address != expected:
         die("recycle-bridged address %s does not match volume-taker-interactive in %s" % (a.address, a.targets))
+    consumer_need = consumer.get("need") or {}
+    ticker_thresholds = {}
+    for t in tickers:
+        try:
+            ticker_thresholds[t] = recycle_bridged_thresholds(
+                t, consumer_need,
+                target_override=a.target_units,
+                floor_override=a.floor_units,
+                min_split_override=a.min_split_units,
+            )
+        except ValueError as e:
+            die("recycle-bridged: %s" % e)
 
     # Validate assets file strictly BEFORE any RPC or locking: reject duplicate ticker definitions,
     # bad precision, wrong canonical asset IDs, or non-bridged aliases.
@@ -2856,10 +2906,11 @@ def cmd_recycle_bridged(a):
             scale = 10 ** spec["prec"]
             aid = spec["id"]
             held_addr = confirmed_at_addr[aid] + in_flight.get(aid, 0)
-            target_atoms = int(round(a.target_units * scale))
-            floor_atoms = int(round(a.floor_units * scale))
+            target_units, floor_units, min_split_units = ticker_thresholds[t]
+            target_atoms = int(round(target_units * scale))
+            floor_atoms = int(round(floor_units * scale))
             reserve_atoms = int(round(a.reserve_units * scale))
-            min_split_atoms = max(1, int(round(a.min_split_units * scale)))
+            min_split_atoms = max(1, int(round(min_split_units * scale)))
 
             utxos = [u for u in all_confirmed_utxos if str(u.get("asset", "")).lower() == aid]
             reserve_utxos, surplus_utxos, avail_confirmed = _select_confirmed_reserve_utxos(utxos, reserve_atoms)
@@ -3039,9 +3090,11 @@ def main():
     c = sp.add_parser("recycle-bridged"); c.add_argument("--node", default="dexnode"); c.add_argument("--wallet", default="volume-taker")
     c.add_argument("--address", required=True); c.add_argument("--assets", required=True); c.add_argument("--targets", required=True)
     c.add_argument("--tickers", default="USDC.e,EURC.e")
-    c.add_argument("--target-units", type=float, default=3.0); c.add_argument("--floor-units", type=float, default=1.8)
+    c.add_argument("--target-units", type=float, default=None, help="override per-ticker target (defaults to volume-taker-interactive.need[ticker] or 3.0)")
+    c.add_argument("--floor-units", type=float, default=None, help="override per-ticker floor (defaults to 0.5*target when scaled from need, else 1.8)")
     c.add_argument("--reserve-units", type=float, default=0.8); c.add_argument("--splits", type=int, default=4)
-    c.add_argument("--min-split-units", type=float, default=0.35); c.add_argument("--lock-file", default="/var/lib/volume-takers/state/wallet.lock")
+    c.add_argument("--min-split-units", type=float, default=None, help="override per-ticker min split (defaults to clamp(0.01*target, 0.35, 15.0) when scaled from need, else 0.35)")
+    c.add_argument("--lock-file", default="/var/lib/volume-takers/state/wallet.lock")
     c.add_argument("--lock-wait-seconds", type=float, default=15.0)
     c.add_argument("--dry-run", action="store_true")
     c = sp.add_parser("consolidate-taker"); c.add_argument("--node", default="dexnode"); c.add_argument("--wallet", default="volume-taker")
