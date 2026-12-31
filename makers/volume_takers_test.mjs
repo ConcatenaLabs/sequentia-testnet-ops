@@ -23,6 +23,8 @@ import {
   hasLiveWalletSpender,
   killActiveSubprocesses,
   drainInFlight,
+  chainPauseReason,
+  railSuccessSample,
   trimTradesWindow,
   pickTreeWallet,
 } from './volume-takers.mjs'
@@ -747,6 +749,53 @@ test('runSubprocessTake handles spawn ENOENT cleanly and removes empty dir', asy
     /spawn/,
   )
   assert.equal(fs.existsSync(takeDir), false)
+})
+
+test('chainPauseReason pauses for the anchor, anchor status, and follower', () => {
+  for (const waiting_on of ['anchor', 'anchor_status']) {
+    assert.equal(chainPauseReason({ waiting_on, anchor_height: 123, anchor_unchanged_seconds: 95 }), 'the Bitcoin anchor (at 123 for 2 min)')
+  }
+  assert.equal(chainPauseReason({ waiting_on: 'follower' }), `the operator's chain follower (lag or failing passes)`)
+  assert.equal(chainPauseReason({ waiting_on: 'nothing' }), null)
+  assert.equal(chainPauseReason(null), null)
+  assert.equal(chainPauseReason('anchor'), null)
+})
+
+test('chainPauseReason tolerates brief certificate waits and pauses on backlog or age', () => {
+  const brief = { waiting_on: 'certificates', rounds_waiting_count: 5, anchor_unchanged_seconds: 60 }
+  assert.equal(chainPauseReason(brief), null)
+  assert.equal(chainPauseReason({ ...brief, rounds_waiting_count: 25 }), 'Arca certificates (25 rounds waiting, anchor unchanged 1 min)')
+  assert.equal(chainPauseReason({ ...brief, anchor_unchanged_seconds: 360 }), 'Arca certificates (5 rounds waiting, anchor unchanged 6 min)')
+  assert.equal(chainPauseReason({ waiting_on: 'certificates', rounds_waiting: Array(20) }), 'Arca certificates (20 rounds waiting, anchor unchanged 0 min)')
+})
+
+test('railSuccessSample measures recovery and poor success over the last hour', () => {
+  const now = 7200e3
+  const stale = Array.from({ length: 32 }, (_, i) => ({ rail: 'tree', t: i, ok: false }))
+  const fresh = Array.from({ length: 14 }, (_, i) => ({ rail: 'tree', t: now - (14 - i) * 60e3, ok: i < 12 }))
+  const recovered = railSuccessSample([...stale, ...fresh], 'tree', now)
+  assert.deepEqual(recovered, fresh)
+  assert.equal(recovered.filter((x) => x.ok).length / recovered.length, 12 / 14)
+
+  const poor = fresh.map((x, i) => ({ ...x, ok: i < 3 }))
+  const sample = railSuccessSample(poor, 'tree', now)
+  assert.deepEqual(sample, poor)
+  assert.equal(sample.filter((x) => x.ok).length / sample.length, 3 / 14)
+})
+
+test('railSuccessSample falls back below 10 recent trades only with at least 20 total on the rail', () => {
+  const now = 7200e3
+  const stale = Array.from({ length: 32 }, (_, i) => ({ rail: 'tree', t: i, ok: false }))
+  const fresh = Array.from({ length: 5 }, (_, i) => ({ rail: 'tree', t: now - 5 + i, ok: true }))
+  const trades = [...stale, ...fresh]
+  assert.deepEqual(railSuccessSample(trades, 'tree', now), trades)
+  assert.deepEqual(railSuccessSample([...trades.slice(-19), { rail: 'pln', t: now, ok: true }], 'tree', now), [])
+})
+
+test('railSuccessSample caps recent trades at the last 50', () => {
+  const now = 7200e3
+  const trades = Array.from({ length: 60 }, (_, i) => ({ rail: 'tree', t: now - (60 - i) * 60e3 + 1, ok: true }))
+  assert.deepEqual(railSuccessSample(trades, 'tree', now), trades.slice(-50))
 })
 
 test('trimTradesWindow drops >24h rows while preserving last 50 per rail', () => {
