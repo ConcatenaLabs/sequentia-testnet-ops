@@ -1419,9 +1419,15 @@ def recycle_bridged_thresholds(ticker, consumer_need, target_override=None, floo
 
     need_val = consumer_need.get(ticker) if isinstance(consumer_need, dict) else None
     if need_val is not None:
-        if isinstance(need_val, bool) or not isinstance(need_val, (int, float)) or not math.isfinite(need_val) or need_val <= 0:
+        if isinstance(need_val, bool) or not isinstance(need_val, (int, float)):
             raise ValueError("invalid volume-taker-interactive.need[%s]: %r" % (ticker, need_val))
-        default_target = float(need_val)
+        try:
+            need_f = float(need_val)
+        except OverflowError:
+            raise ValueError("invalid volume-taker-interactive.need[%s]: %r" % (ticker, need_val))
+        if not math.isfinite(need_f) or need_f <= 0:
+            raise ValueError("invalid volume-taker-interactive.need[%s]: %r" % (ticker, need_val))
+        default_target = need_f
         default_floor = default_target * 0.5
         default_min_split = max(0.35, min(15.0, default_target * 0.01))
     else:
@@ -1430,7 +1436,10 @@ def recycle_bridged_thresholds(ticker, consumer_need, target_override=None, floo
         default_min_split = 0.35
 
     target = float(default_target if target_override is None else target_override)
-    floor = float(default_floor if floor_override is None else floor_override)
+    if floor_override is None and target_override is not None:
+        floor = target * 0.5
+    else:
+        floor = float(default_floor if floor_override is None else floor_override)
     min_split = float(default_min_split if min_split_override is None else min_split_override)
     if not math.isfinite(target) or target < 1e-6:
         raise ValueError("invalid target_units for %s: %r" % (ticker, target))
@@ -2876,16 +2885,21 @@ def cmd_recycle_bridged(a):
             print("  recycle-bridged: active wallet spender pid(s) %s targeting %s; skipped" % (
                 ",".join(str(p) for p in orphans), a.wallet))
             return
-        # Capture a consistent snapshot of BOTH pending sends (listsinceblock) AND confirmed UTXOs
-        # (listunspent) where getbestblockhash is identical before and after both calls (retrying
-        # up to 3 times if a block or reorg lands mid-snapshot) so wallet_tip represents the exact
-        # chain state for both reconciliation and reserve/fee coin selection.
+        # Capture a consistent snapshot of pending sends (from BOTH volume-taker and, when loaded,
+        # read-only maker-bridged so fund + recycle-bridged never double-fund the same shortfall)
+        # AND confirmed UTXOs (listunspent) where getbestblockhash is identical before and after.
+        loaded_wallets = rpc(a.node, "listwallets")
+        include_maker_bridged = isinstance(loaded_wallets, list) and "maker-bridged" in loaded_wallets and a.wallet != "maker-bridged"
         wallet_tip = None
         in_flight = None
         all_confirmed_utxos = None
         for _ in range(3):
             tip_before = str(rpc(a.node, "getbestblockhash", [])).lower()
-            snap_in_flight = _pending_mempool_sends_to(a.node, a.wallet, a.address, requested_aids, since_block=scan_bestblock)
+            snap_in_flight = dict(_pending_mempool_sends_to(a.node, a.wallet, a.address, requested_aids, since_block=scan_bestblock))
+            if include_maker_bridged:
+                mb_in_flight = _pending_mempool_sends_to(a.node, "maker-bridged", a.address, requested_aids, since_block=scan_bestblock)
+                for aid_k, amt_k in mb_in_flight.items():
+                    snap_in_flight[aid_k] = snap_in_flight.get(aid_k, 0) + amt_k
             snap_utxos = [u for u in rpc(a.node, "listunspent", [1, 9999999], a.wallet)
                           if u.get("spendable", True)]
             tip_after = str(rpc(a.node, "getbestblockhash", [])).lower()

@@ -950,8 +950,12 @@ class CmdRecycleBridgedTest(unittest.TestCase):
         # USDC.e scales from need=2000; EURC.e keeps legacy defaults
         self.assertEqual(maker_funds.recycle_bridged_thresholds("USDC.e", need), (2000.0, 1000.0, 15.0))
         self.assertEqual(maker_funds.recycle_bridged_thresholds("EURC.e", need), (3.0, 1.8, 0.35))
-        # Explicit overrides win
+        # Explicit overrides win, and partial --target-units override scales default floor to 0.5*target
         self.assertEqual(maker_funds.recycle_bridged_thresholds("USDC.e", need, 10.0, 5.0, 1.0), (10.0, 5.0, 1.0))
+        self.assertEqual(maker_funds.recycle_bridged_thresholds("USDC.e", need, target_override=500.0), (500.0, 250.0, 15.0))
+        for bad in (0, -1, True, float("inf"), float("nan"), "2000", 10 ** 400):
+            with self.assertRaises(ValueError):
+                maker_funds.recycle_bridged_thresholds("USDC.e", {"USDC.e": bad})
 
         # End-to-end dry-run: held=4.45 USDC.e (>= legacy 1.8, < scaled 1000.0) MUST recycle when wallet holds surplus
         with open(self.targets_path, "w") as f:
@@ -994,6 +998,28 @@ class CmdRecycleBridgedTest(unittest.TestCase):
         out = buf.getvalue()
         self.assertIn("would move 40000000 atoms", out)
         self.assertNotIn("enough", out)
+
+        # In-flight send from maker-bridged is counted so fund + recycle-bridged do not double-fund
+        def fake_rpc_mb(node, method, params=None, wallet=None):
+            if method == "listwallets":
+                return ["volume-taker", "maker-bridged"]
+            if method == "listsinceblock" and wallet == "maker-bridged":
+                return {"transactions": [{"category": "send", "address": INTERACTIVE_ADDR, "asset": USDC_ID, "amount": -19.9555, "fee": 0, "confirmations": 1, "txid": "aa" * 32}]}
+            return fake_rpc(node, method, params, wallet)
+
+        buf2 = io.StringIO()
+        with mock.patch.object(maker_funds, "rpc", side_effect=fake_rpc_mb), \
+             mock.patch.object(maker_funds, "onchain_at", return_value=4_450_000), \
+             contextlib.redirect_stdout(buf2):
+            maker_funds.cmd_recycle_bridged(self._args(
+                tickers="USDC.e",
+                target_units=None,
+                floor_units=None,
+                min_split_units=None,
+                reserve_units=0.8,
+                dry_run=True,
+            ))
+        self.assertIn("enough", buf2.getvalue())
 
 
 if __name__ == "__main__":

@@ -13,7 +13,9 @@ import {
   isPlnNoOfferError,
   isInsufficientUtxoError,
   isNoLiquidityOfferError,
+  paySourceKeyOf,
   nextBackoffMs,
+  ONCHAIN_NO_OFFER_MAX_BACKOFF_MS,
   isOnchainCollisionError,
   parseNonNegInt,
   mergeAvoid,
@@ -1126,4 +1128,12 @@ test('onchain bridged/liquidity error matching and exponential backoff', () => {
   assert.equal(nextBackoffMs(99), 600000)
   assert.equal(nextBackoffMs(-3), 60000)
   assert.equal(nextBackoffMs(1, { baseMs: 1000, maxMs: 5000 }), 2000)
+  assert.equal(ONCHAIN_NO_OFFER_MAX_BACKOFF_MS, 3600000)
+  assert.equal(nextBackoffMs(6, { baseMs: 60000, maxMs: ONCHAIN_NO_OFFER_MAX_BACKOFF_MS }), 3600000)
+  assert.equal(nextBackoffMs(5, { baseMs: 60000, maxMs: ONCHAIN_NO_OFFER_MAX_BACKOFF_MS }), 1920000)
+
+  assert.notEqual(
+    paySourceKeyOf({ base: 'tSEQ', quote: 'USDC.e' }, 'buy', ['samechain']),
+    paySourceKeyOf({ base: 'USDC.e', quote: 'EURC.e' }, 'sell', ['covenant']),
+  )
 })

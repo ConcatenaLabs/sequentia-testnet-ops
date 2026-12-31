@@ -76,10 +76,15 @@ export function isNoLiquidityOfferError (msg) {
   const s = String(msg ?? '')
   return /^no (?:ask|bid) offer on the allowed rails\b/.test(s) && s.includes('(0 candidates')
 }
+export function paySourceKeyOf (pair, side, families) {
+  const fams = Array.isArray(families) ? families : parseFamilies(families)
+  return `${payAssetOf(pair, side)}:${fams.join(',')}`
+}
 export function nextBackoffMs (streak, { baseMs = 60000, maxMs = 600000 } = {}) {
   const n = Math.max(0, Math.floor(Number(streak) || 0))
   return Math.min(maxMs, baseMs * 2 ** Math.min(n, 20))
 }
+export const ONCHAIN_NO_OFFER_MAX_BACKOFF_MS = 3600000
 export function slotKeyOf (rail, pairKey, side) {
   // Tree swaps may flip sides based on per-wallet inventory, so lock tree per pair;
   // pln and onchain have disjoint buy/sell maker processes, so lock per (pair, side).
@@ -1011,8 +1016,8 @@ const inFlightSlot = new Set()      // `${rail}:${pair.key}:${side}` — allows 
 const inFlightPayAsset = new Set()  // on-chain pay-asset lock — prevents concurrent UTXO double-selection (txn-mempool-conflict)
 const plnCooldown = createMakerCooldown(now)
 const onchainSlotCooldown = new Map() // `${pair.key}:${side}` -> expiresAt
-const onchainPayAssetCooldown = new Map() // payAsset -> expiresAt (e.g. empty interactive bridged address awaiting recycle)
-const onchainPayAssetStreak = new Map() // payAsset -> consecutive insufficient-UTXO failure count
+const onchainPayAssetCooldown = new Map() // `${payAsset}:${families}` -> expiresAt (separates interactive samechain vs wallet covenant spends)
+const onchainPayAssetStreak = new Map() // `${payAsset}:${families}` -> consecutive insufficient-UTXO failure count
 const onchainSlotNoOfferStreak = new Map() // `${pair.key}:${side}` -> consecutive 0-candidate no-offer count
 const PLN_SETTLE_COOLDOWN_MS = parseNonNegInt(cfg.crosser?.pln_settle_cooldown_ms, 20000, 'crosser.pln_settle_cooldown_ms', { min: 0, max: 600000 })
 const PLN_BUSY_COOLDOWN_MS = parseNonNegInt(cfg.crosser?.pln_busy_cooldown_ms, 90000, 'crosser.pln_busy_cooldown_ms', { min: 0, max: 600000 })
@@ -1151,29 +1156,35 @@ async function trade (pair, rail, side, usd) {
     })
   }
   const onchainKey = `${pair.key}:${side}`
-  const payAsset = payAssetOf(pair, side)
   const famList = onchainFamiliesOf(pair, side)
+  const paySourceKey = paySourceKeyOf(pair, side, famList)
   const usesWallet = famList.includes('covenant') || famList.includes('samechain')
   try {
     const r = await crosserTake(pair, side, atoms, famList.join(','), [], usesWallet)
-    onchainPayAssetStreak.delete(payAsset)
+    onchainPayAssetStreak.delete(paySourceKey)
     onchainSlotNoOfferStreak.delete(onchainKey)
     if (ONCHAIN_SETTLE_COOLDOWN_MS > 0) onchainSlotCooldown.set(onchainKey, now() + ONCHAIN_SETTLE_COOLDOWN_MS)
     return r
   } catch (e) {
-    if (isInsufficientUtxoError(e.message)) {
-      const streak = onchainPayAssetStreak.get(payAsset) || 0
-      onchainPayAssetStreak.set(payAsset, streak + 1)
-      onchainPayAssetCooldown.set(payAsset, now() + nextBackoffMs(streak))
+    const errMsg = String(e.message || '')
+    if (isInsufficientUtxoError(errMsg)) {
+      const streak = onchainPayAssetStreak.get(paySourceKey) || 0
+      onchainPayAssetStreak.set(paySourceKey, streak + 1)
+      onchainPayAssetCooldown.set(paySourceKey, now() + nextBackoffMs(streak))
     }
-    if (isNoLiquidityOfferError(e.message)) {
+    if (isNoLiquidityOfferError(errMsg)) {
       const streak = onchainSlotNoOfferStreak.get(onchainKey) || 0
       onchainSlotNoOfferStreak.set(onchainKey, streak + 1)
-      onchainSlotCooldown.set(onchainKey, now() + nextBackoffMs(streak))
-    } else if (isOnchainCollisionError(e.message) && ONCHAIN_BUSY_COOLDOWN_MS > 0) {
-      onchainSlotCooldown.set(onchainKey, now() + ONCHAIN_BUSY_COOLDOWN_MS)
-    } else if (ONCHAIN_SETTLE_COOLDOWN_MS > 0) {
-      onchainSlotCooldown.set(onchainKey, now() + ONCHAIN_SETTLE_COOLDOWN_MS)
+      onchainSlotCooldown.set(onchainKey, now() + nextBackoffMs(streak, { baseMs: 60000, maxMs: ONCHAIN_NO_OFFER_MAX_BACKOFF_MS }))
+    } else {
+      if (isOnchainCollisionError(errMsg) || /\([1-9]\d* candidates/.test(errMsg)) {
+        onchainSlotNoOfferStreak.delete(onchainKey)
+      }
+      if (isOnchainCollisionError(errMsg) && ONCHAIN_BUSY_COOLDOWN_MS > 0) {
+        onchainSlotCooldown.set(onchainKey, now() + ONCHAIN_BUSY_COOLDOWN_MS)
+      } else if (ONCHAIN_SETTLE_COOLDOWN_MS > 0) {
+        onchainSlotCooldown.set(onchainKey, now() + ONCHAIN_SETTLE_COOLDOWN_MS)
+      }
     }
     throw e
   }
@@ -1210,15 +1221,17 @@ function launch (pair, rail, sizeBounds) {
   const slotKey = slotKeyOf(rail, pair.key, side)
   const pairSideKey = `${pair.key}:${side}`
   const payAsset = rail === 'onchain' ? payAssetOf(pair, side) : null
-  const usesCovenantWallet = rail === 'onchain' && onchainFamiliesOf(pair, side).some((f) => f === 'covenant' || f === 'samechain')
+  const onchainFams = rail === 'onchain' ? onchainFamiliesOf(pair, side) : []
+  const paySourceKey = rail === 'onchain' ? paySourceKeyOf(pair, side, onchainFams) : null
+  const usesCovenantWallet = rail === 'onchain' && onchainFams.some((f) => f === 'covenant' || f === 'samechain')
   if (inFlightSlot.has(slotKey)) { busySkipped[rail]++; return }
   if (rail === 'pln' && (plnCooldown.isSlotCooling(pairSideKey) || plnCooldown.count(pairSideKey) >= PLN_MAX_AVOID)) { busySkipped.pln++; return }
   if (rail === 'onchain') {
     if (usesCovenantWallet && covenantWalletBusy) { busySkipped.onchain++; return }
     if (inFlightPayAsset.has(payAsset)) { busySkipped.onchain++; return }
-    const payUntil = onchainPayAssetCooldown.get(payAsset) || 0
+    const payUntil = onchainPayAssetCooldown.get(paySourceKey) || 0
     if (payUntil > now()) { busySkipped.onchain++; return }
-    if (payUntil) onchainPayAssetCooldown.delete(payAsset)
+    if (payUntil) onchainPayAssetCooldown.delete(paySourceKey)
     const until = onchainSlotCooldown.get(pairSideKey) || 0
     if (until > now()) { busySkipped.onchain++; return }
     if (until) onchainSlotCooldown.delete(pairSideKey)
