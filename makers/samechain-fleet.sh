@@ -50,7 +50,7 @@ EURX EURX e39685e718516156679088d9400d11a1eb82bf7cc27c5b9f5a614b8c91246d13 8
 GOLD GOLD 3a0f9192219db59f8d7f87d93ac6311095dfe1255d149727b87baaa7d2cc71a1 8
 SILVR SILVR 57dfa6b0eff594cc3ef1de5555e0526d1eb5590289e014e7663b292edcd63f48 8
 OILX OILX 4dfe69c334a9cdf4005ddf3889bba1bc397703fa8da669254877f3209caf7c8f 8
-USDC.e USDC 9121a8204fda7aab6108b8e09b3a07aa5b7858df7b536393a5a8d636801aebfa 6 0.07
+USDC.e USDC 4fbf24f5debf41e09b4103957b4510fb2bacf558b373a0b20b0f8be5b137d536 6 120
 EURC.e EURC d1bb6f4d0d12dde93405c23da8da38c6d00270930d75b7cdcb91ad8f0646efef 6 0.07"}
 
 # The node RPC URL carries a password, so it lives on the box only.
@@ -117,10 +117,10 @@ launch() { # acct side baseId baseKey basePrec quoteId quoteKey quotePrec keyfil
   is_atoms "$bamt" && is_atoms "$qamt" || { echo "[sc-fleet] amounts '$bamt'/'$qamt' are not whole atoms; retrying"; return 1; }
   fee=$b; [ "$side" = buy ] && fee=$q
   case "$fee" in
-    9121a8204fda7aab6108b8e09b3a07aa5b7858df7b536393a5a8d636801aebfa|d1bb6f4d0d12dde93405c23da8da38c6d00270930d75b7cdcb91ad8f0646efef)
+    4fbf24f5debf41e09b4103957b4510fb2bacf558b373a0b20b0f8be5b137d536|d1bb6f4d0d12dde93405c23da8da38c6d00270930d75b7cdcb91ad8f0646efef)
       fee=$b
       case "$fee" in
-        9121a8204fda7aab6108b8e09b3a07aa5b7858df7b536393a5a8d636801aebfa|d1bb6f4d0d12dde93405c23da8da38c6d00270930d75b7cdcb91ad8f0646efef)
+        4fbf24f5debf41e09b4103957b4510fb2bacf558b373a0b20b0f8be5b137d536|d1bb6f4d0d12dde93405c23da8da38c6d00270930d75b7cdcb91ad8f0646efef)
           fee=c8eccacf0953e1931cd31e434d8319101cc36e6c38b0e2104d8687552fae3e40 ;;
       esac ;;
   esac

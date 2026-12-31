@@ -47,7 +47,7 @@
     },
     {
       "ticker": "USDC.e",
-      "id": "9121a8204fda7aab6108b8e09b3a07aa5b7858df7b536393a5a8d636801aebfa",
+      "id": "4fbf24f5debf41e09b4103957b4510fb2bacf558b373a0b20b0f8be5b137d536",
       "precision": 6,
       "feed": "USDC"
     },
@@ -261,10 +261,10 @@
         "onchain"
       ],
       "size_usd": {
-        "min": 0.08,
-        "max": 0.18
+        "min": 10,
+        "max": 35
       },
-      "usd_per_day": 25,
+      "usd_per_day": 5000,
       "onchain_families": {
         "buy": "samechain",
         "sell": "covenant"
@@ -293,10 +293,10 @@
         "onchain"
       ],
       "size_usd": {
-        "min": 0.08,
-        "max": 0.18
+        "min": 10,
+        "max": 35
       },
-      "usd_per_day": 25,
+      "usd_per_day": 5000,
       "onchain_families": {
         "buy": "samechain",
         "sell": "covenant"
@@ -325,10 +325,10 @@
         "onchain"
       ],
       "size_usd": {
-        "min": 0.08,
-        "max": 0.18
+        "min": 10,
+        "max": 35
       },
-      "usd_per_day": 25,
+      "usd_per_day": 5000,
       "onchain_families": {
         "buy": "samechain",
         "sell": "covenant"
@@ -357,10 +357,10 @@
         "onchain"
       ],
       "size_usd": {
-        "min": 0.08,
-        "max": 0.18
+        "min": 10,
+        "max": 35
       },
-      "usd_per_day": 25,
+      "usd_per_day": 5000,
       "onchain_families": {
         "buy": "samechain",
         "sell": "covenant"
@@ -395,10 +395,10 @@
         "onchain"
       ],
       "size_usd": {
-        "min": 0.08,
-        "max": 0.18
+        "min": 10,
+        "max": 35
       },
-      "usd_per_day": 25,
+      "usd_per_day": 5000,
       "onchain_families": {
         "buy": "samechain",
         "sell": "covenant"
@@ -427,10 +427,10 @@
         "onchain"
       ],
       "size_usd": {
-        "min": 0.08,
-        "max": 0.18
+        "min": 10,
+        "max": 35
       },
-      "usd_per_day": 25,
+      "usd_per_day": 5000,
       "onchain_families": {
         "buy": "samechain",
         "sell": "covenant"

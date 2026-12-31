@@ -115,9 +115,21 @@ DEFAULT_ASSETS: dict[str, dict[str, Any]] = {
 }
 
 EXTRA_PRICED_ASSETS: dict[str, tuple[str, ...]] = {
+    "4fbf24f5debf41e09b4103957b4510fb2bacf558b373a0b20b0f8be5b137d536": ("USDC.E", "USDC"),
     "9121a8204fda7aab6108b8e09b3a07aa5b7858df7b536393a5a8d636801aebfa": ("USDC.E", "USDC"),
     "d1bb6f4d0d12dde93405c23da8da38c6d00270930d75b7cdcb91ad8f0646efef": ("EURC.E", "EURC"),
 }
+
+EXTRA_ASSET_PRECISIONS: dict[str, int] = {
+    "4fbf24f5debf41e09b4103957b4510fb2bacf558b373a0b20b0f8be5b137d536": 6,
+    "9121a8204fda7aab6108b8e09b3a07aa5b7858df7b536393a5a8d636801aebfa": 6,
+    "d1bb6f4d0d12dde93405c23da8da38c6d00270930d75b7cdcb91ad8f0646efef": 6,
+}
+
+
+def asset_atom_divisor(asset_id: str) -> Decimal:
+    prec = EXTRA_ASSET_PRECISIONS.get(asset_id.lower(), 8)
+    return Decimal(10 ** prec)
 
 BTC_LEG_ALIASES = {"btc", "tbtc", "sbtc", "288677892fa3ce0d3b0f789b6fc8c4a23fe5271f398c30da60d4827639de3e8b"}
 
@@ -738,7 +750,7 @@ def resolve_trade_fee(
         elif leg_id == sbtc_id or leg_id in BTC_LEG_ALIASES:
             p = asset_usd_price("SBTC", prices)
         if p > 0:
-            notional_usd = (Decimal(leg_atoms) / COIN_DEC) * Decimal(str(p))
+            notional_usd = (Decimal(leg_atoms) / asset_atom_divisor(leg_id)) * Decimal(str(p))
             break
     if notional_usd <= 0:
         return None
@@ -1305,7 +1317,7 @@ class FeeDistributor:
                                             self.state["seen_levo_ids"].append(key)
                                         continue
                                     fee_usd_d = (
-                                        (Decimal(verified_atoms) / COIN_DEC)
+                                        (Decimal(verified_atoms) / asset_atom_divisor(pay_asset))
                                         * Decimal(str(p))
                                         * Decimal(LEVO_FEE_BPS)
                                         / Decimal(BPS_DENOM)
