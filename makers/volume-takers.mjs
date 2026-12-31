@@ -20,12 +20,14 @@
 // when the step's last `clean_minutes` broke no rule. Any rule broken holds the ramp at the step
 // below and says which (`HOLD` in the log): the box's CPU pressure over `max_cpu_pressure` (the
 // share of the last minute its tasks waited for a CPU; the load average over `max_load_share` of
-// its cores where the kernel keeps none), a rail's success rate under `min_success` (over its last 50 trades), the in-tree trade's
+// its cores where the kernel keeps none), a rail's success rate under `min_success` (over up to its
+// last 50 trades in the last hour when at least 10 occurred, else its last 50), the in-tree trade's
 // p95 time over `max_tree_p95_ms` (the operator's co-signing is most of it), or the wallet probe
 // (a person's trade, through the public wallet-facing maker, every `probe_seconds`) slower by more
-// than `max_probe_worse_ms` than at the first step. While the operator's finality waits on the
-// Bitcoin anchor (`chain`), the in-tree rail and the probe make no trade and the ramp holds (a
-// pause, never a step back); Lightning and the chain need no Arca finality and trade on.
+// than `max_probe_worse_ms` than at the first step. While the operator's finality is stalled on the
+// Bitcoin anchor, follower lag, or a certificate backlog (`chain`), the in-tree rail and the probe
+// make no trade and the ramp holds (a pause, never a step back); Lightning and the chain need no
+// Arca finality and trade on.
 //
 //   node makers/volume-takers.mjs --config /etc/volume-takers/volume-takers.json [--dry-run]
 //
@@ -225,7 +227,7 @@ export async function runPlnTakeWithRetry ({
   throw new Error('pln take retry loop terminated without a result')
 }
 
-export function chainPauseReason (c, { certRoundsThreshold = 20, certAgeSeconds = 300 } = {}) {
+export function chainPauseReason (c, { certRoundsThreshold = 20 } = {}) {
   if (!c || typeof c !== 'object') return null
   if (c.waiting_on === 'anchor' || c.waiting_on === 'anchor_status') {
     return `the Bitcoin anchor (at ${c.anchor_height} for ${Math.round((c.anchor_unchanged_seconds || 0) / 60)} min)`
@@ -234,8 +236,8 @@ export function chainPauseReason (c, { certRoundsThreshold = 20, certAgeSeconds 
   if (c.waiting_on === 'certificates') {
     const roundsWaiting = typeof c.rounds_waiting_count === 'number' && Number.isFinite(c.rounds_waiting_count)
       ? c.rounds_waiting_count : (Array.isArray(c.rounds_waiting) ? c.rounds_waiting.length : 0)
-    const age = typeof c.anchor_unchanged_seconds === 'number' && Number.isFinite(c.anchor_unchanged_seconds) ? c.anchor_unchanged_seconds : 0
-    if (roundsWaiting >= certRoundsThreshold || age >= certAgeSeconds) {
+    if (roundsWaiting >= certRoundsThreshold) {
+      const age = typeof c.anchor_unchanged_seconds === 'number' && Number.isFinite(c.anchor_unchanged_seconds) ? c.anchor_unchanged_seconds : 0
       return `Arca certificates (${roundsWaiting} rounds waiting, anchor unchanged ${Math.round(age / 60)} min)`
     }
   }

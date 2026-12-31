@@ -761,11 +761,11 @@ test('chainPauseReason pauses for the anchor, anchor status, and follower', () =
   assert.equal(chainPauseReason('anchor'), null)
 })
 
-test('chainPauseReason tolerates brief certificate waits and pauses on backlog or age', () => {
+test('chainPauseReason tolerates brief certificate waits even with an old anchor and pauses on backlog', () => {
   const brief = { waiting_on: 'certificates', rounds_waiting_count: 5, anchor_unchanged_seconds: 60 }
   assert.equal(chainPauseReason(brief), null)
+  assert.equal(chainPauseReason({ ...brief, rounds_waiting_count: 8, anchor_unchanged_seconds: 2060 }), null)
   assert.equal(chainPauseReason({ ...brief, rounds_waiting_count: 25 }), 'Arca certificates (25 rounds waiting, anchor unchanged 1 min)')
-  assert.equal(chainPauseReason({ ...brief, anchor_unchanged_seconds: 360 }), 'Arca certificates (5 rounds waiting, anchor unchanged 6 min)')
   assert.equal(chainPauseReason({ waiting_on: 'certificates', rounds_waiting: Array(20) }), 'Arca certificates (20 rounds waiting, anchor unchanged 0 min)')
 })
 
