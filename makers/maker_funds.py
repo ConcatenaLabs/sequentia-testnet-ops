@@ -1179,19 +1179,22 @@ def cmd_leafcfg(a):
     feed = http_json(a.prices)
     assets = assets_of(a.assets)
     small = set(x for x in a.small.split(",") if x)
+    sup = set(x for x in getattr(a, "supervised", "USDC.e,EURC.e").split(",") if x) | small
+    first_ov = {k.strip(): float(v) for item in getattr(a, "first_usd_per_asset", "").split(",") if "=" in item for k, v in [item.split("=", 1)]}
+    coin_ov = {k.strip(): float(v) for item in getattr(a, "coin_usd_per_asset", "").split(",") if "=" in item for k, v in [item.split("=", 1)]}
     pa = {x["id"]: {"ticker": x["feed"], "precision": x["prec"]} for x in assets}
     def atoms(x, usd):
         px = price(feed, x["feed"])
         return str(max(1, int(usd / px * 10 ** x["prec"]))) if px else None
     def first_of(x):
-        return atoms(x, a.first_usd_small if x["t"] in small else a.first_usd)
+        return atoms(x, first_ov.get(x["t"], a.first_usd_small if x["t"] in small else a.first_usd))
     ladder = {"levels": a.levels, "step_bps": a.step_bps, "growth": a.growth}
     pairs = []
     if a.btc:
         pa["BTC"] = {"ticker": "tBTC", "precision": 8}
         btcp = price(feed, "tBTC")
         for x in assets:
-            if x["t"] in small or not first_of(x):
+            if x["t"] in sup or not first_of(x):
                 continue
             pairs.append({"give": "BTC", "want": x["id"], "price": True, "min_give": "10000",
                           "ladder": dict(ladder, first=str(int(a.btc_first_sats)))})
@@ -1216,9 +1219,9 @@ def cmd_leafcfg(a):
                            "pairs": [{"give": x["id"], "want": y["id"], "price": True,
                                       "ladder": {"levels": a.levels, "step_bps": a.step_bps, "growth": a.rest_growth, "first": atoms(x, a.rest_first_usd)}}
                                      for x in assets for y in assets
-                                     if x is not y and x["t"] not in small and y["t"] not in small and first_of(x) and price(feed, y["feed"])]}
+                                     if x is not y and x["t"] not in sup and y["t"] not in sup and first_of(x) and price(feed, y["feed"])]}
     cfg["prices"] = {"url": a.feed_url, "spread_bps": a.spread_bps, "assets": pa}
-    cfg["coin_size"] = {x["id"]: atoms(x, a.coin_usd_small if x["t"] in small else a.coin_usd) for x in assets if price(feed, x["feed"])}
+    cfg["coin_size"] = {x["id"]: atoms(x, coin_ov.get(x["t"], a.coin_usd_small if x["t"] in small else a.coin_usd)) for x in assets if price(feed, x["feed"])}
     cfg["board_keep"] = {x["id"]: atoms(x, 0.05 if x["t"] in small else 2) for x in assets if price(feed, x["feed"])}
     cfg["fee_margin"] = {x["id"]: atoms(x, 0.02 if x["t"] in small else 0.2) for x in assets if price(feed, x["feed"])}
     json.dump(cfg, open(a.out, "w"), indent=2)
@@ -1229,11 +1232,18 @@ def cmd_leafcfg(a):
 
 def cmd_plan_leaf(a):
     """A leaf maker's funding plan: `usd` of each asset it gives (`usd_small` for the
-    small-supply ones), counting what it holds in leaves and what waits at its address."""
+    small-supply ones, or explicit `usd_per_asset` overrides), counting what it holds in leaves
+    and what waits at its address."""
     held = json.load(open(a.held)) if a.held else {}
     small = set(x for x in a.small.split(",") if x)
+    overrides = {}
+    for item in getattr(a, "usd_per_asset", "").split(","):
+        if "=" in item:
+            k, v = item.split("=", 1)
+            overrides[k.strip()] = float(v)
     plan = [{"name": a.name, "kind": "leaf", "node": a.node, "address": a.address, "held": held,
-             "need": {x["t"]: (a.usd_small if x["t"] in small else a.usd) for x in assets_of(a.assets) if x["t"] not in a.skip.split(",")}}]
+             "need": {x["t"]: overrides.get(x["t"], a.usd_small if x["t"] in small else a.usd)
+                      for x in assets_of(a.assets) if x["t"] not in a.skip.split(",")}}]
     json.dump(plan, open(a.out, "w"), indent=1)
 
 
@@ -1281,8 +1291,11 @@ def cmd_plan_covseed(a):
         sums[m.group(1)] = sum(float(x) for x in m.group(2).split(",") if x.strip()) * scale
     if small:
         n, v0, g = int(small.group(1)), float(small.group(2)), float(small.group(3))
+        base_small = sum(v0 * g ** i for i in range(n))
+        um = re.search(r"COVSEED_USDCE_SCALE \|\| (\d+(?:\.\d+)?)", src)
+        usdce_scale = float(os.environ.get("COVSEED_USDCE_SCALE") or (um.group(1) if um else 1.0))
         for k in re.findall(r'"([A-Za-z.]+)"\s*:\s*SMALL', src):
-            sums[k] = sum(v0 * g ** i for i in range(n))
+            sums[k] = base_small * (usdce_scale if k == "USDC.e" and "USDCE_SCALE" in src else 1.0)
     tick = {"SEQ": "tSEQ"}
     assets = [x["t"] for x in assets_of(a.assets)]
     need = {}
@@ -1616,7 +1629,7 @@ def _pending_mempool_sends_to(node, wallet, address, allowed_aids, since_block=N
 
 # Canonical testnet bridged stablecoin asset IDs and display precisions.
 BRIDGED_ASSETS = {
-    "USDC.e": {"id": "9121a8204fda7aab6108b8e09b3a07aa5b7858df7b536393a5a8d636801aebfa", "prec": 6},
+    "USDC.e": {"id": "4fbf24f5debf41e09b4103957b4510fb2bacf558b373a0b20b0f8be5b137d536", "prec": 6},
     "EURC.e": {"id": "d1bb6f4d0d12dde93405c23da8da38c6d00270930d75b7cdcb91ad8f0646efef", "prec": 6},
 }
 
@@ -3003,16 +3016,18 @@ def main():
     c.add_argument("--max-sats-day", type=int, default=None, help="at most this many sats to the target in any 24 hours (default: its target)")
     c = sp.add_parser("plan-sc"); c.add_argument("--accounts"); c.add_argument("--assets"); c.add_argument("--usd", type=float, default=390000); c.add_argument("--coins", type=int, default=4); c.add_argument("--out")
     c = sp.add_parser("leafcfg"); c.add_argument("--config"); c.add_argument("--assets"); c.add_argument("--prices"); c.add_argument("--feed-url")
-    c.add_argument("--out"); c.add_argument("--btc", action="store_true"); c.add_argument("--small", default="USDC.e,EURC.e")
+    c.add_argument("--out"); c.add_argument("--btc", action="store_true"); c.add_argument("--small", default="EURC.e"); c.add_argument("--supervised", default="USDC.e,EURC.e")
     c.add_argument("--levels", type=int, default=8); c.add_argument("--step-bps", type=int, default=25); c.add_argument("--growth", type=float, default=1.4)
     c.add_argument("--first-usd", type=float, default=12000); c.add_argument("--first-usd-small", type=float, default=0.25)
+    c.add_argument("--first-usd-per-asset", default="USDC.e=50"); c.add_argument("--coin-usd-per-asset", default="USDC.e=500")
     c.add_argument("--coin-usd", type=float, default=25000); c.add_argument("--coin-usd-small", type=float, default=2)
     c.add_argument("--spread-bps", type=int, default=30); c.add_argument("--btc-first-sats", type=int, default=15000000)
     c.add_argument("--btc-asset-first-usd", type=float, default=12000)
     c.add_argument("--rest-relay", default=""); c.add_argument("--rest-first-usd", type=float, default=5000); c.add_argument("--rest-growth", type=float, default=1.3)
     c = sp.add_parser("plan-leaf"); c.add_argument("--name"); c.add_argument("--node"); c.add_argument("--address"); c.add_argument("--assets")
     c.add_argument("--held"); c.add_argument("--usd", type=float, default=1000000); c.add_argument("--usd-small", type=float, default=10)
-    c.add_argument("--small", default="USDC.e,EURC.e"); c.add_argument("--skip", default=""); c.add_argument("--out")
+    c.add_argument("--small", default="EURC.e"); c.add_argument("--usd-per-asset", default=os.environ.get("HEALTH_LEAF_USD_PER_ASSET", "USDC.e=6000"))
+    c.add_argument("--skip", default=""); c.add_argument("--out")
     c = sp.add_parser("quotes"); c.add_argument("--url"); c.add_argument("--config"); c.add_argument("--assets"); c.add_argument("--min", type=int, default=8); c.add_argument("--minutes", type=int, default=20)
     c = sp.add_parser("plan-covseed"); c.add_argument("--seeder"); c.add_argument("--assets"); c.add_argument("--wallet"); c.add_argument("--node")
     c.add_argument("--address"); c.add_argument("--margin", type=float, default=1.25); c.add_argument("--fee-usd", type=float, default=2000); c.add_argument("--out")

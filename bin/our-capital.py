@@ -32,7 +32,7 @@ ASSETS = {
     "3a0f9192219db59f8d7f87d93ac6311095dfe1255d149727b87baaa7d2cc71a1": ("GOLD", 8, "GOLD"),
     "57dfa6b0eff594cc3ef1de5555e0526d1eb5590289e014e7663b292edcd63f48": ("SILVR", 8, "SILVR"),
     "4dfe69c334a9cdf4005ddf3889bba1bc397703fa8da669254877f3209caf7c8f": ("OILX", 8, "OILX"),
-    "9121a8204fda7aab6108b8e09b3a07aa5b7858df7b536393a5a8d636801aebfa": ("USDC.e", 6, "USDC"),
+    "4fbf24f5debf41e09b4103957b4510fb2bacf558b373a0b20b0f8be5b137d536": ("USDC.e", 6, "USDC"),
     "d1bb6f4d0d12dde93405c23da8da38c6d00270930d75b7cdcb91ad8f0646efef": ("EURC.e", 6, "EURC"),
     "BTC": ("BTC", 8, "tBTC"),
 }

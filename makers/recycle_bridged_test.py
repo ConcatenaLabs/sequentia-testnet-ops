@@ -12,7 +12,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import maker_funds
 
-USDC_ID = "9121a8204fda7aab6108b8e09b3a07aa5b7858df7b536393a5a8d636801aebfa"
+USDC_ID = "4fbf24f5debf41e09b4103957b4510fb2bacf558b373a0b20b0f8be5b137d536"
 EURC_ID = "d1bb6f4d0d12dde93405c23da8da38c6d00270930d75b7cdcb91ad8f0646efef"
 TSEQ_ID = "c8eccacf0953e1931cd31e434d8319101cc36e6c38b0e2104d8687552fae3e40"
 USDX_ID = "2a515539da5e6a60caa7766ecd65bac0c10d15717ddd2088844ba58f4d04b9de"

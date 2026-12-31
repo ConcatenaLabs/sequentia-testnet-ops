@@ -17,7 +17,8 @@
       "address_file": "/root/lq1/arca-operator.address",
       "need": {
         "*": 20000000,
-        "tSEQ": 18000000
+        "tSEQ": 18000000,
+        "USDC.e": 1000
       },
       "float_floor": {
         "comment": "What the operator's wallet must be able to spend on the chain of each asset, in whole units, for holders moving coins out of the Ark: a move out pays the whole coin given up, so five of the faucet's coins of it (a stake moves a whole tSEQ faucet coin); USDC.e and EURC.e, which no faucet pays, at about twenty times what holders keep of them in the Ark. Below it the health pass logs ARCA FLOAT LOW.",
@@ -42,7 +43,17 @@
         "EURX": 1500000,
         "GOLD": 1500000,
         "SILVR": 1500000,
-        "OILX": 1500000
+        "OILX": 1500000,
+        "USDC.e": 38000
+      }
+    },
+    "xmm": {
+      "comment": "The cross-chain BTC<->asset maker fleet's Sequentia wallet on dexnode.",
+      "kind": "wallet",
+      "wallet": "xmm",
+      "node": "dexnode",
+      "need": {
+        "USDC.e": 12000
       }
     },
     "lsp-inventory": {
@@ -56,7 +67,8 @@
         "EURX": 200000,
         "GOLD": 200000,
         "SILVR": 200000,
-        "OILX": 200000
+        "OILX": 200000,
+        "USDC.e": 4000
       }
     },
     "volume-taker": {
@@ -70,7 +82,8 @@
         "EURX": 300000,
         "GOLD": 300000,
         "SILVR": 300000,
-        "OILX": 300000
+        "OILX": 300000,
+        "USDC.e": 4000
       }
     },
     "faucet-btc": {
@@ -97,7 +110,8 @@
         "EURX": 120000,
         "GOLD": 120000,
         "SILVR": 120000,
-        "OILX": 120000
+        "OILX": 120000,
+        "USDC.e": 2000
       }
     }
   },

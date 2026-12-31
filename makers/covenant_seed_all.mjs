@@ -71,7 +71,7 @@ const ASSETS = ENV.COVSEED_ASSETS ? JSON.parse(ENV.COVSEED_ASSETS) : {
   GOLD:  ["3a0f9192219db59f8d7f87d93ac6311095dfe1255d149727b87baaa7d2cc71a1", "GOLD", 8, "GOLD"],
   SILVR: ["57dfa6b0eff594cc3ef1de5555e0526d1eb5590289e014e7663b292edcd63f48", "SILVR", 8, "SILVR"],
   OILX:  ["4dfe69c334a9cdf4005ddf3889bba1bc397703fa8da669254877f3209caf7c8f", "OILX", 8, "OILX"],
-  "USDC.e": ["9121a8204fda7aab6108b8e09b3a07aa5b7858df7b536393a5a8d636801aebfa", "9121a8204fda7aab6108b8e09b3a07aa5b7858df7b536393a5a8d636801aebfa", 6, "USDC"],
+  "USDC.e": ["4fbf24f5debf41e09b4103957b4510fb2bacf558b373a0b20b0f8be5b137d536", "4fbf24f5debf41e09b4103957b4510fb2bacf558b373a0b20b0f8be5b137d536", 6, "USDC"],
   "EURC.e": ["d1bb6f4d0d12dde93405c23da8da38c6d00270930d75b7cdcb91ad8f0646efef", "d1bb6f4d0d12dde93405c23da8da38c6d00270930d75b7cdcb91ad8f0646efef", 6, "EURC"],
 };
 const IDS = Object.fromEntries(Object.entries(ASSETS).map(([k, v]) => [k, v[0]]));
@@ -88,6 +88,7 @@ const INTERNAL = Object.fromEntries(Object.entries(IDS).map(([k,v])=>[k,revHex(v
 // Ladder: USD notional per level, per SOLD asset (inventory-bound). USDC.e and EURC.e are
 // minted by the bridge a few units at a time, so their levels are cents.
 const SMALL = Array.from({ length: 20 }, (_, k) => +(0.2 * Math.pow(1.08, k)).toFixed(2));
+const USDCE_SCALE = Number(ENV.COVSEED_USDCE_SCALE || 500);
 // COVSEED_SCALE multiplies every level of the faucet assets (50: about $10,000 a side within 1%
 // of the price on this rail alone, beside the interactive and resting ladders of the same book).
 const SCALE = Number(ENV.COVSEED_SCALE || 50);
@@ -99,7 +100,7 @@ const BASE_LEVELS = {
   SILVR: [50,54,58,63,68,73,79,86,93,100,108,117,126,136,147,159,171,185,200,216],
   OILX:  [44,48,51,55,60,65,70,75,81,88,95,103,111,120,129,140,151,163,176,190],
 };
-const LEVELS = { "USDC.e": SMALL, "EURC.e": SMALL,
+const LEVELS = { "USDC.e": SMALL.map((n) => +(n * USDCE_SCALE).toFixed(2)), "EURC.e": SMALL,
   ...Object.fromEntries(Object.entries(BASE_LEVELS).map(([k, v]) => [k, v.map((n) => n * SCALE)])) };
 // Distance of each level from the feed's mid: 30 bps at the touch, +25 bps a level, 5% at the
 // twentieth. It ran to 30% before: a book whose asks sat 11% over the market on average, out to
@@ -107,7 +108,7 @@ const LEVELS = { "USDC.e": SMALL, "EURC.e": SMALL,
 // locktime, so only levels funded from now on take this scale.
 const SPREADS = [0.003,0.0055,0.008,0.0105,0.013,0.0155,0.018,0.0205,0.023,0.0255,0.028,0.0305,0.033,0.0355,0.038,0.0405,0.043,0.0455,0.048,0.0505];
 // Never spend the wallet below this floor of each asset (the node's units, 1e8 atoms).
-const FLOOR = { SEQ: 150, USDX: 5, EURX: 5, GOLD: 0.01, SILVR: 0.5, OILX: 0.3, "USDC.e": 0.0005, "EURC.e": 0.0005 };
+const FLOOR = { SEQ: 150, USDX: 5, EURX: 5, GOLD: 0.01, SILVR: 0.5, OILX: 0.3, "USDC.e": 0.5, "EURC.e": 0.0005 };
 
 
 // ---------- covenant rate fitting ----------
@@ -381,10 +382,11 @@ let removed=0, reposted=0, relisted=0, fundedNew=0, skipped=0, crossSkipped=0;
 // 1) reconcile existing state
 // live relay view of our own offers: a PARTIAL fill re-rests the remainder
 // under the SAME offer_id at a NEW outpoint - adopt it instead of re-funding.
-let mine = new Map();
+let mine = new Map(), mineLoaded = false;
 try {
   const mj = await (await fetch(`${RELAY}/v1/offers?maker_pubkey=${makerPub}`)).json();
   for (const of_ of (mj.offers||mj.Offers||[])) mine.set(of_.offer_id||of_.offerId, of_);
+  mineLoaded = true;
 } catch {}
 const keep=[];
 // A probe pass leaves the ladder as it is: every order counts as alive, none is posted.
@@ -418,6 +420,25 @@ for (const o of (PROBE ? [] : state.orders)){
   // books: its coins stay locked in the covenant until the lock passes, and covenant_reclaim.py,
   // run at the end of this pass, takes them back through the REFUND leaf. Dropped from the state
   // instead, nothing knew of them any more.
+  const expPair = o.signedOffer && o.signedOffer.pair;
+  if (expPair && ((IDS[o.sellSym] && expPair.base_asset !== IDS[o.sellSym] && expPair.quote_asset !== IDS[o.sellSym]) ||
+                  (IDS[o.recvSym] && expPair.base_asset !== IDS[o.recvSym] && expPair.quote_asset !== IDS[o.recvSym]))){
+    const oid = o.signedOffer.offer_id;
+    const cr = await seqob.signAndCancel(oid, MPRIV).catch(e => ({ err: String(e) }));
+    if ((!mineLoaded || mine.has(oid)) && cr && cr.err && !/offer not found|unknown offer|HTTP 404|404 not found|already cancel|expired/i.test(cr.err)){
+      console.log(`ROTATE-CANCEL-LATER ${o.levelKey}: ${cr.err.slice(0, 120)}`);
+      keep.push(o); continue;
+    }
+    delete parked[oid];
+    const soldStillActive = IDS[o.sellSym] && (expPair.base_asset === IDS[o.sellSym] || expPair.quote_asset === IDS[o.sellSym]);
+    if (soldStillActive){
+      console.log(`ASSET-ROTATED ${o.levelKey}: retiring offer ${oid.slice(0,12)} to state.expired for ${o.sellSym} reclaim`);
+      (state.expired ||= []).push(o);
+    } else {
+      console.log(`ASSET-ROTATED ${o.levelKey}: dropping retired-asset offer ${oid.slice(0,12)}`);
+    }
+    removed++; continue;
+  }
   if (o.expiryLocktime <= tip + 30){
     console.log(`EXPIRING ${o.levelKey} (locktime ${o.expiryLocktime})`);
     (state.expired ||= []).push(o); removed++; continue;
@@ -501,7 +522,7 @@ for (let i=0;i<ORDER.length;i++) for (let j=i+1;j<ORDER.length;j++){
 // sized to what the wallet holds, every level scaled alike, rather than funded until it runs out.
 const scale = Object.fromEntries(ORDER.map(s=>[s,1]));
 for (const s of ORDER){
-  if (LEVELS[s] !== SMALL || !(asked[s] > 0) || !(usd[s] > 0)) continue;
+  if ((s !== "USDC.e" && s !== "EURC.e") || !(asked[s] > 0) || !(usd[s] > 0)) continue;
   const holdsUsd = Math.max(0, balOf(s) - FLOOR[s]) * 1e8 / 10 ** PREC[s] * usd[s];
   // A margin for rounding each level up to whole atoms.
   scale[s] = Math.min(1, 0.97 * holdsUsd / asked[s]);
