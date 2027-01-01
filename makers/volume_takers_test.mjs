@@ -11,6 +11,11 @@ import {
   isPlnOfferBusyError,
   isPlnSizeRaceError,
   isPlnNoOfferError,
+  isInsufficientUtxoError,
+  isNoLiquidityOfferError,
+  paySourceKeyOf,
+  nextBackoffMs,
+  ONCHAIN_NO_OFFER_MAX_BACKOFF_MS,
   isOnchainCollisionError,
   parseNonNegInt,
   mergeAvoid,
@@ -1104,4 +1109,31 @@ test('pickTreeWallet probes idle wallets in parallel, retries timed-out wallets,
     /aborted on shutdown/,
   )
   assert.equal(wStop.busy, false)
+})
+
+test('onchain bridged/liquidity error matching and exponential backoff', () => {
+  assert.equal(isInsufficientUtxoError('error: build request: error on target amount: total utxo amount does not cover target amount'), true)
+  assert.equal(isInsufficientUtxoError('other error'), false)
+
+  assert.equal(isNoLiquidityOfferError('no bid offer on the allowed rails to take 103535 base atoms from (0 candidates; )'), true)
+  assert.equal(isNoLiquidityOfferError('no ask offer on the allowed rails to take 500 base atoms from (0 candidates; )'), true)
+  assert.equal(isNoLiquidityOfferError('no bid offer on the allowed rails to take 500 base atoms from (2 candidates; skipped)'), false)
+  assert.equal(isNoLiquidityOfferError('error: no maker co-sign received: i/o timeout'), false)
+
+  assert.equal(nextBackoffMs(0), 60000)
+  assert.equal(nextBackoffMs(1), 120000)
+  assert.equal(nextBackoffMs(2), 240000)
+  assert.equal(nextBackoffMs(3), 480000)
+  assert.equal(nextBackoffMs(4), 600000)
+  assert.equal(nextBackoffMs(99), 600000)
+  assert.equal(nextBackoffMs(-3), 60000)
+  assert.equal(nextBackoffMs(1, { baseMs: 1000, maxMs: 5000 }), 2000)
+  assert.equal(ONCHAIN_NO_OFFER_MAX_BACKOFF_MS, 3600000)
+  assert.equal(nextBackoffMs(6, { baseMs: 60000, maxMs: ONCHAIN_NO_OFFER_MAX_BACKOFF_MS }), 3600000)
+  assert.equal(nextBackoffMs(5, { baseMs: 60000, maxMs: ONCHAIN_NO_OFFER_MAX_BACKOFF_MS }), 1920000)
+
+  assert.notEqual(
+    paySourceKeyOf({ base: 'tSEQ', quote: 'USDC.e' }, 'buy', ['samechain']),
+    paySourceKeyOf({ base: 'USDC.e', quote: 'EURC.e' }, 'sell', ['covenant']),
+  )
 })

@@ -242,6 +242,8 @@ class CmdRecycleBridgedTest(unittest.TestCase):
         with open(upper_assets, "w") as f:
             f.write(f"tSEQ SEQ {TSEQ_ID.upper()} 8\nUSDC.e USDC {USDC_ID.upper()} 6\nEURC.e EURC {EURC_ID.upper()} 6\n")
         def fake_rpc(node, method, params=None, wallet=None, timeout=60):
+            if method == "listwallets":
+                return ["volume-taker"]
             if method == "dumpassetlabels":
                 return {"tSEQ": TSEQ_ID, "USDC.e": USDC_ID, "EURC.e": EURC_ID}
             if method == "listwallets":
@@ -264,6 +266,8 @@ class CmdRecycleBridgedTest(unittest.TestCase):
 
     def test_dry_run_read_only_and_evicted_send_fails_closed_within_scope(self):
         def fake_rpc(node, method, params=None, wallet=None, timeout=60):
+            if method == "listwallets":
+                return ["volume-taker"]
             if method == "dumpassetlabels":
                 return {"tSEQ": TSEQ_ID}
             if method == "listwallets":
@@ -299,6 +303,8 @@ class CmdRecycleBridgedTest(unittest.TestCase):
 
     def test_reconciliation_rpc_error_fails_closed(self):
         def fake_rpc(node, method, params=None, wallet=None, timeout=60):
+            if method == "listwallets":
+                return ["volume-taker"]
             if method == "dumpassetlabels":
                 return {"tSEQ": TSEQ_ID}
             if method == "getaddressinfo":
@@ -375,6 +381,8 @@ class CmdRecycleBridgedTest(unittest.TestCase):
         created_inputs = []
         fee_keys = []
         def fake_rpc(node, method, params=None, wallet=None, timeout=60):
+            if method == "listwallets":
+                return ["volume-taker"]
             if method == "dumpassetlabels":
                 return {"tSEQ": TSEQ_ID, "USDX": USDX_ID, "USDC.e": USDC_ID, "EURC.e": EURC_ID}
             if method == "getaddressinfo":
@@ -419,6 +427,8 @@ class CmdRecycleBridgedTest(unittest.TestCase):
         created_assets = []
         created_inputs = []
         def fake_rpc(node, method, params=None, wallet=None, timeout=60):
+            if method == "listwallets":
+                return ["volume-taker"]
             if method == "dumpassetlabels":
                 return {"tSEQ": TSEQ_ID, "USDC.e": USDC_ID, "EURC.e": EURC_ID}
             if method == "getaddressinfo":
@@ -467,6 +477,8 @@ class CmdRecycleBridgedTest(unittest.TestCase):
         # 1. sendrawtransaction returning None (no error) must fail closed and abort bundle 2
         created = []
         def fake_rpc_null_txid(node, method, params=None, wallet=None, timeout=60):
+            if method == "listwallets":
+                return ["volume-taker"]
             if method == "dumpassetlabels":
                 return {"tSEQ": TSEQ_ID, "USDC.e": USDC_ID, "EURC.e": EURC_ID}
             if method == "getaddressinfo":
@@ -545,6 +557,8 @@ class CmdRecycleBridgedTest(unittest.TestCase):
 
         seen_since = []
         def fake_rpc(node, method, params=None, wallet=None, timeout=60):
+            if method == "listwallets":
+                return ["volume-taker"]
             if method == "dumpassetlabels":
                 return {"tSEQ": TSEQ_ID, "USDC.e": USDC_ID, "EURC.e": EURC_ID}
             if method == "listwallets":
@@ -580,6 +594,8 @@ class CmdRecycleBridgedTest(unittest.TestCase):
         ]
         seen_since = []
         def fake_rpc(node, method, params=None, wallet=None, timeout=60):
+            if method == "listwallets":
+                return ["volume-taker"]
             if method == "dumpassetlabels":
                 return {"tSEQ": TSEQ_ID, "USDC.e": USDC_ID, "EURC.e": EURC_ID}
             if method == "listwallets":
@@ -610,6 +626,8 @@ class CmdRecycleBridgedTest(unittest.TestCase):
         sent_txs = []
         def fake_rpc(node, method, params=None, wallet=None, timeout=60):
             nonlocal hdr_calls
+            if method == "listwallets":
+                return ["volume-taker"]
             if method == "dumpassetlabels":
                 return {"tSEQ": TSEQ_ID, "USDC.e": USDC_ID, "EURC.e": EURC_ID}
             if method == "getaddressinfo":
@@ -775,6 +793,8 @@ class CmdRecycleBridgedTest(unittest.TestCase):
     def test_small_fee_coin_retries_larger_coin_of_same_asset_before_fallback(self):
         created_inputs = []
         def fake_rpc(node, method, params=None, wallet=None, timeout=60):
+            if method == "listwallets":
+                return ["volume-taker"]
             if method == "dumpassetlabels":
                 return {"tSEQ": TSEQ_ID, "USDC.e": USDC_ID, "EURC.e": EURC_ID}
             if method == "getaddressinfo":
@@ -833,6 +853,8 @@ class CmdRecycleBridgedTest(unittest.TestCase):
     def test_caps_splits_to_available_confirmed_fee_utxos(self):
         created_inputs = []
         def fake_rpc(node, method, params=None, wallet=None, timeout=60):
+            if method == "listwallets":
+                return ["volume-taker"]
             if method == "dumpassetlabels":
                 return {"tSEQ": TSEQ_ID, "USDC.e": USDC_ID, "EURC.e": EURC_ID}
             if method == "getaddressinfo":
@@ -881,6 +903,8 @@ class CmdRecycleBridgedTest(unittest.TestCase):
         mempool = {"cc" * 32: True}
 
         def fake_rpc(node, method, params=None, wallet=None, timeout=60):
+            if method == "listwallets":
+                return ["volume-taker"]
             if method == "dumpassetlabels":
                 return {"tSEQ": TSEQ_ID}
             if method == "getaddressinfo":
@@ -944,6 +968,84 @@ class CmdRecycleBridgedTest(unittest.TestCase):
         # Deduplicated USDC.e built 2 disjoint confirmed-input txs (smallest-first fee coins f2 then f1), NEVER touching reserve r1
         self.assertEqual(created_inputs, [["s1", "f2"], ["s2", "f1"]])
         self.assertEqual(fee_assets, ["tSEQ", "tSEQ"])
+
+    def test_thresholds_scale_from_consumer_need_and_keep_eurc_defaults(self):
+        need = {"USDC.e": 2000}
+        # USDC.e scales from need=2000; EURC.e keeps legacy defaults
+        self.assertEqual(maker_funds.recycle_bridged_thresholds("USDC.e", need), (2000.0, 1000.0, 15.0))
+        self.assertEqual(maker_funds.recycle_bridged_thresholds("EURC.e", need), (3.0, 1.8, 0.35))
+        # Explicit overrides win, and partial --target-units override scales default floor to 0.5*target
+        self.assertEqual(maker_funds.recycle_bridged_thresholds("USDC.e", need, 10.0, 5.0, 1.0), (10.0, 5.0, 1.0))
+        self.assertEqual(maker_funds.recycle_bridged_thresholds("USDC.e", need, target_override=500.0), (500.0, 250.0, 15.0))
+        for bad in (0, -1, True, float("inf"), float("nan"), "2000", 10 ** 400, 1e303):
+            with self.assertRaises(ValueError):
+                maker_funds.recycle_bridged_thresholds("USDC.e", {"USDC.e": bad})
+
+        # End-to-end dry-run: held=4.45 USDC.e (>= legacy 1.8, < scaled 1000.0) MUST recycle when wallet holds surplus
+        with open(self.targets_path, "w") as f:
+            json.dump({"consumers": {"volume-taker-interactive": {"address": INTERACTIVE_ADDR, "need": {"USDC.e": 2000}}}}, f)
+
+        def fake_rpc(node, method, params=None, wallet=None):
+            if method == "dumpassetlabels":
+                return {"USDC.e": USDC_ID, "EURC.e": EURC_ID, "tSEQ": TSEQ_ID, "USDX": USDX_ID}
+            if method == "getblockheader":
+                return {"confirmations": 1}
+            if method == "getaddressinfo":
+                return {"ismine": False}
+            if method == "listwallets":
+                return ["volume-taker"]
+            if method == "getbestblockhash":
+                return "00" * 32
+            if method == "listsinceblock":
+                return {"transactions": []}
+            if method == "listunspent":
+                return [
+                    {"txid": "r1", "vout": 0, "asset": USDC_ID, "amount": 0.01, "spendable": True},
+                    {"txid": "s1", "vout": 0, "asset": USDC_ID, "amount": 0.20, "spendable": True},
+                    {"txid": "s2", "vout": 0, "asset": USDC_ID, "amount": 0.20, "spendable": True},
+                ]
+            raise AssertionError(f"unexpected RPC {method}")
+
+        import io, contextlib
+        buf = io.StringIO()
+        with mock.patch.object(maker_funds, "rpc", side_effect=fake_rpc), \
+             mock.patch.object(maker_funds, "onchain_at", return_value=4_450_000), \
+             contextlib.redirect_stdout(buf):
+            maker_funds.cmd_recycle_bridged(self._args(
+                tickers="USDC.e",
+                target_units=None,
+                floor_units=None,
+                min_split_units=None,
+                reserve_units=0.8,
+                dry_run=True,
+            ))
+        out = buf.getvalue()
+        self.assertIn("would move 40000000 atoms", out)
+        self.assertNotIn("enough", out)
+
+        # In-flight send from maker-bridged is counted so fund + recycle-bridged do not double-fund
+        def fake_rpc_mb(node, method, params=None, wallet=None):
+            if method == "listwallets":
+                return ["volume-taker", "maker-bridged"]
+            if method == "listsinceblock" and wallet == "maker-bridged":
+                return {"transactions": [{"category": "send", "address": INTERACTIVE_ADDR, "asset": USDC_ID, "amount": -19.9555, "fee": 0, "confirmations": 0, "txid": "aa" * 32}]}
+            if method == "getmempoolentry":
+                return {"height": 100}
+            return fake_rpc(node, method, params, wallet)
+
+        buf2 = io.StringIO()
+        with mock.patch.object(maker_funds, "rpc", side_effect=fake_rpc_mb), \
+             mock.patch.object(maker_funds, "onchain_at", return_value=4_450_000), \
+             contextlib.redirect_stdout(buf2):
+            maker_funds.cmd_recycle_bridged(self._args(
+                tickers="USDC.e",
+                target_units=None,
+                floor_units=None,
+                min_split_units=None,
+                reserve_units=0.8,
+                dry_run=True,
+            ))
+        self.assertIn("enough", buf2.getvalue())
 
 
 if __name__ == "__main__":
